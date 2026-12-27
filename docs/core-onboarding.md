@@ -27,6 +27,8 @@ cores/<core_name>/
 ```
 
 > **提交路径白名单与防作弊 TCB 约束**：裸机启动代码与标准 MMIO 运行时由平台受保护的 [`cores/common/sw/`](../cores/common/sw/) 统一提供并锁定编译；参赛 PR 仅允许新增或修改所属 `cores/<core_name>/`（仅含 `core.yaml`、可选 `README.md`、`adapter/rtl_files.f` 与 `.v/.vh/.sv/.svh` 硬件包装）及 [`THIRD_PARTY_NOTICES.md`](../THIRD_PARTY_NOTICES.md) 中的许可证声明，严禁提交自定义 `sw/` 目录、`flow/run_<core_name>.sh`、宿主机可执行脚本/C++ 代码，亦严禁在 RTL 中使用 `$c()`、`DPI-C`、`$system()`、`$fopen()` 等宿主机交互原语或修改 `platform/`、`cores/common/`、`bench/`、`scripts/`、`history/`、`.github/`。
+>
+> **上游 RTL 条件编译兼容说明**：`build_axi4_sim.sh` 对仓内 `adapter/` 包装始终执行严格文本扫描，对外部上游 RTL 则先按 `rtl_files.f` 中的 `incdir:`/`define:` 参数执行 `verilator -E` 预处理并审计实际生效源码（不会误报未引用头文件或未激活条件分支），最后再审计 Verilator 生成的 C++ 模型产物。若锁定版本的官方上游核仅在 `` `ifndef SYNTHESIS `` 分支内含仿真空桩（如 DPI-C `export` stub），无需修改上游源码，只需在 `rtl_files.f` 添加 `define:SYNTHESIS` 且不引入含 `$fopen` 的仿真 tracer 源文件即可。
 
 `cores/<core_name>/adapter/rtl_files.f` 声明式示例：
 
