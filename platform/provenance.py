@@ -83,10 +83,11 @@ def safe_rel(path: Path, base: Path = REPO_ROOT) -> str:
         return str(path)
 
 
-def sanitize_provenance_path(path: Path, base: Path = REPO_ROOT) -> str:
+def sanitize_provenance_path(path: Path, base: Path | None = None) -> str:
     """将写入 provenance.json 的路径脱敏：仓内保留相对 POSIX 路径，仓外仅保留 <external>/<basename>。"""
+    eff_base = REPO_ROOT if base is None else base
     try:
-        return path.resolve().relative_to(base.resolve()).as_posix()
+        return path.resolve().relative_to(eff_base.resolve()).as_posix()
     except ValueError:
         return f"<external>/{path.name}"
 
@@ -332,21 +333,20 @@ def resolve_rtl_dir(core_doc: dict[str, Any], rtl_dir_override: Path | None = No
 
 
 def resolve_sim_binary(core_doc: dict[str, Any], sim_bin_override: Path | None = None) -> Path | None:
-    """自动定位已编译的 Verilator 仿真器二进制，用于绑定 sim_binary_sha256。"""
+    """自动定位已编译的 Verilator 仿真器二进制，用于绑定 sim_binary_sha256。
+
+    安全红线：不采信 core.yaml sim.env 中声明的任何 *_SIM 路径，避免配置重定向至任意宿主机二进制。
+    解析优先级：
+      1) 显式 CLI --sim-bin 覆盖；
+      2) 进程环境变量 <CORE_UPPER>_SIM（如 PICORV32_SIM / IBEX_SIM）；
+      3) 容器预构建仿真器缓存 build/.sandbox_sim/<core>/（与 sandbox.py build-sim 对齐，拒绝符号链接）；
+      4) 按约定目录 $HOME/<core>-build/ 探测（支持 <CORE>_BUILD_DIR 覆盖）。
+    """
     if sim_bin_override is not None:
         return sim_bin_override.resolve()
     core_name = str(core_doc["name"])
-    sim_cfg = core_doc.get("sim") or {}
-    sim_env = sim_cfg.get("env") or {}
 
-    # 1) core.yaml sim.env 中显式指定的 *_SIM
-    for k, v in sim_env.items():
-        if k.endswith("_SIM") and v:
-            cand = Path(os.path.expanduser(os.path.expandvars(str(v)))).resolve()
-            if cand.is_file():
-                return cand
-
-    # 2) 进程环境变量 <CORE_UPPER>_SIM（如 PICORV32_SIM / IBEX_SIM / NEORV32_SIM / VEXRISCV_SIM）
+    # 1) 进程环境变量 <CORE_UPPER>_SIM（如 PICORV32_SIM / IBEX_SIM / NEORV32_SIM / VEXRISCV_SIM）
     base_key = "IBEX" if core_name.startswith("ibex") else core_name.upper()
     for env_key in (f"{core_name.upper()}_SIM", f"{base_key}_SIM"):
         val = os.environ.get(env_key, "").strip()
@@ -354,6 +354,19 @@ def resolve_sim_binary(core_doc: dict[str, Any], sim_bin_override: Path | None =
             cand = Path(os.path.expanduser(val)).resolve()
             if cand.is_file():
                 return cand
+
+    # 2) 容器预构建仿真器缓存 build/.sandbox_sim/<core>/（拒绝符号链接与目录穿越）
+    if re.fullmatch(r"[a-z0-9][a-z0-9_]*", core_name):
+        sb_root = (REPO_ROOT / "build" / ".sandbox_sim").resolve()
+        sb_dir = (sb_root / core_name).resolve()
+        if sb_dir.is_dir() and sb_dir.is_relative_to(sb_root):
+            expected_name = "Vibex_simple_system" if core_name.startswith("ibex") else f"V{core_name}_soc"
+            exact = sb_dir / expected_name
+            if exact.is_file() and not exact.is_symlink():
+                return exact.resolve()
+            for cand in sorted(sb_dir.iterdir()):
+                if cand.is_file() and not cand.is_symlink() and cand.name.startswith("V") and not cand.suffix:
+                    return cand.resolve()
 
     # 3) 按约定目录探测（支持 <CORE>_BUILD_DIR 覆盖）
     candidates: list[Path] = []
@@ -931,15 +944,29 @@ def verify_provenance(
         sim_meta = doc["simulator"]
         if sim_meta.get("binary_sha256"):
             spath: Path | None = None
+            sim_symlink_blocked = False
             if sim_bin is not None:
                 spath = sim_bin.resolve()
             else:
                 rec_bp = sim_meta.get("binary_path")
                 if isinstance(rec_bp, str) and rec_bp and not rec_bp.startswith("<external>/"):
-                    cand = Path(rec_bp)
-                    spath = cand if cand.is_absolute() else (REPO_ROOT / cand).resolve()
+                    cand_raw = Path(rec_bp) if Path(rec_bp).is_absolute() else (REPO_ROOT / rec_bp)
+                    repo_res = REPO_ROOT.resolve()
+                    if not Path(rec_bp).is_absolute():
+                        try:
+                            cand_raw.resolve().relative_to(repo_res)
+                        except ValueError:
+                            _add("sim_binary_sha256", False, f"仿真器相对路径越界: {rec_bp}")
+                            sim_symlink_blocked = True
+                            cand_raw = None
+                    if cand_raw is not None:
+                        if cand_raw.is_symlink():
+                            _add("sim_binary_sha256", False, f"仿真器二进制路径为符号链接，拒绝校验: {rec_bp}")
+                            sim_symlink_blocked = True
+                        elif cand_raw.is_file():
+                            spath = cand_raw.resolve()
                 elif sim_meta.get("binary_name"):
-                    # 对脱敏的 <external>/<binary_name>：仅当显式环境变量指定 *_SIM 时自动关联核验（或由 --sim-bin 显式传入）
+                    # 对脱敏的 <external>/<binary_name>：优先匹配显式 *_SIM 环境变量，其次回退探测 build/.sandbox_sim/<core>/
                     base_key = "IBEX" if core_name.startswith("ibex") else core_name.upper()
                     for env_key in (f"{core_name.upper()}_SIM", f"{base_key}_SIM"):
                         env_val = os.environ.get(env_key, "").strip()
@@ -948,7 +975,19 @@ def verify_provenance(
                             if cand.is_file() and cand.name == sim_meta["binary_name"]:
                                 spath = cand
                                 break
-            if spath is not None and spath.is_file():
+                    if spath is None and re.fullmatch(r"[a-z0-9][a-z0-9_]*", core_name):
+                        sb_root = (REPO_ROOT / "build" / ".sandbox_sim").resolve()
+                        sb_cand = sb_root / core_name / str(sim_meta["binary_name"])
+                        if sb_cand.is_symlink():
+                            _add(
+                                "sim_binary_sha256",
+                                False,
+                                f"沙箱仿真器缓存为符号链接，拒绝校验: {sb_cand.name}",
+                            )
+                            sim_symlink_blocked = True
+                        elif sb_cand.is_file() and sb_cand.resolve().is_relative_to(sb_root):
+                            spath = sb_cand.resolve()
+            if not sim_symlink_blocked and spath is not None and spath.is_file():
                 s_sha = sha256_file(spath)
                 _add(
                     "sim_binary_sha256",
