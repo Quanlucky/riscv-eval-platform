@@ -1259,6 +1259,163 @@ class TestAntiCheatAndPRPolicy(unittest.TestCase):
                     self.assertIn("安全红线", res.stderr)
                     self.assertFalse((out_sim / "Vext_evil_soc").exists())
 
+    def test_build_axi4_sim_preprocessor_aware_scan(self) -> None:
+        import shutil
+
+        if os.name != "posix" or not shutil.which("verilator"):
+            self.skipTest("Requires POSIX + verilator")
+
+        base_doc = yaml.safe_load((REPO_ROOT / "cores" / "picorv32" / "core.yaml").read_text(encoding="utf-8"))
+        top_tpl = (REPO_ROOT / "cores" / "common" / "axi4_template" / "core_axi4_single_top.sv").read_text(
+            encoding="utf-8"
+        )
+        top_header = top_tpl.replace("module core_axi4_single_top", "module ext_pp_soc").split(
+            "  // 在此处例化你的处理器核", 1
+        )[0]
+        ok_adapter_sv = (
+            top_header
+            + "  assign trap = 1'b0;\n"
+            + "  assign m_axi_awvalid = 1'b0; assign m_axi_awid = 4'd0; assign m_axi_awaddr = 32'd0;\n"
+            + "  assign m_axi_awlen = 8'd0; assign m_axi_awsize = 3'd2; assign m_axi_awburst = 2'b01;\n"
+            + "  assign m_axi_wvalid = 1'b0; assign m_axi_wdata = 32'd0; assign m_axi_wstrb = 4'd0; assign m_axi_wlast = 1'b1;\n"
+            + "  assign m_axi_bready = 1'b1;\n"
+            + "  assign m_axi_arvalid = 1'b0; assign m_axi_arid = 4'd0; assign m_axi_araddr = 32'd0;\n"
+            + "  assign m_axi_arlen = 8'd0; assign m_axi_arsize = 3'd2; assign m_axi_arburst = 2'b01;\n"
+            + "  assign m_axi_rready = 1'b1;\n"
+            + "  pp_sub u_sub(.clk(clk));\n"
+            + "endmodule\n"
+        )
+
+        with tempfile.TemporaryDirectory(prefix="build_axi4_pp_中文_") as td:
+            td_path = Path(td)
+            fake_repo = td_path / "repo"
+            shutil.copytree(REPO_ROOT / "cores" / "common", fake_repo / "cores" / "common")
+            cdir = fake_repo / "cores" / "ext_pp"
+            (cdir / "adapter").mkdir(parents=True)
+            doc = copy.deepcopy(base_doc)
+            doc["name"] = "ext_pp"
+            doc["sim"]["run_script"] = "flow/run_axi4_core.sh"
+            doc["sim"]["bus_topology"] = "single"
+            doc["sim"]["top_module"] = "ext_pp_soc"
+            doc["sim"]["rtl_filelist"] = "cores/ext_pp/adapter/rtl_files.f"
+            (cdir / "core.yaml").write_text(yaml.safe_dump(doc), encoding="utf-8")
+
+            ext_rtl = td_path / "ext_rtl"
+            inc_dir = ext_rtl / "inc"
+            inc_dir.mkdir(parents=True)
+            out_sim = td_path / "out_sim"
+            secret_hdr = td_path / "outside_secret.svh"
+            secret_hdr.write_text('module secret_leak; endmodule\n', encoding="utf-8")
+
+            # 未引用的 incdir 头文件含 DPI-C 与 $readmemh，不应再被盲扫误报
+            (inc_dir / "unused_sim_util.svh").write_text(
+                'export "DPI-C" function unused_dpi;\ninitial $readmemh("foo.hex", mem);\n',
+                encoding="utf-8",
+            )
+            # 被引用的头文件：仅在 `ifndef SYNTHESIS 内导出 DPI-C
+            (inc_dir / "guarded_dpi.svh").write_text(
+                '`ifndef SYNTHESIS\nexport "DPI-C" function sim_hdr_stub;\n'
+                'function automatic int sim_hdr_stub(); return 0; endfunction\n`endif\n',
+                encoding="utf-8",
+            )
+            stub_rtl = (
+                '`timescale 1ns / 1ps\n'
+                'module pp_sub(input logic clk);\n'
+                '`include "guarded_dpi.svh"\n'
+                '`ifndef SYNTHESIS\n'
+                '  export "DPI-C" function simutil_get_scramble_key;\n'
+                '  function automatic int simutil_get_scramble_key(output bit [127:0] val); return 0; endfunction\n'
+                '`endif\n'
+                '`define M_DPI(x) import "DPI-C" function int x();\n'
+                '`ifdef ENABLE_EVIL_DPI\n'
+                '  `M_DPI(evil_fn)\n'
+                '`endif\n'
+                '  wire _unused = clk;\n'
+                'endmodule\n'
+            )
+
+            def run_build(flist_text: str, adapter_text: str = ok_adapter_sv) -> subprocess.CompletedProcess[str]:
+                (cdir / "adapter" / "rtl_files.f").write_text(flist_text, encoding="utf-8")
+                (cdir / "adapter" / "ext_pp_soc.sv").write_text(adapter_text, encoding="utf-8")
+                return subprocess.run(
+                    [
+                        "bash",
+                        str(fake_repo / "cores" / "common" / "build_axi4_sim.sh"),
+                        "--core",
+                        "ext_pp",
+                        "--rtl-dir",
+                        str(ext_rtl),
+                        "--out-dir",
+                        str(out_sim),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+
+            (ext_rtl / "pp_sub.sv").write_text(stub_rtl, encoding="utf-8")
+
+            # 1) 未传 define:SYNTHESIS -> 应被阶段 1a 拦截并定位到 guarded_dpi.svh
+            res_no_syn = run_build("incdir:rtl:inc\nrtl:pp_sub.sv\nadapter:ext_pp_soc.sv\n")
+            self.assertNotEqual(res_no_syn.returncode, 0)
+            self.assertIn("安全红线", res_no_syn.stderr)
+            self.assertIn("guarded_dpi.svh", res_no_syn.stderr)
+            self.assertFalse((out_sim / "Vext_pp_soc").exists())
+
+            # 2) 传入 define:SYNTHESIS + 中文目录路径 -> 应零误报通过并编出无 DPI 符号的仿真器
+            res_ok = run_build("incdir:rtl:inc\ndefine:SYNTHESIS\nrtl:pp_sub.sv\nadapter:ext_pp_soc.sv\n")
+            self.assertEqual(res_ok.returncode, 0, f"stderr:\n{res_ok.stderr}\nstdout:\n{res_ok.stdout}")
+            self.assertTrue((out_sim / "Vext_pp_soc").is_file())
+            self.assertEqual(list(out_sim.glob(".pp_*")), [])
+            for gf in list(out_sim.glob("Vext_pp_soc*.h")) + list(out_sim.glob("Vext_pp_soc*.cpp")):
+                self.assertNotIn("svdpi.h", gf.read_text(encoding="utf-8", errors="replace"))
+
+            # 3) 激活宏展开的 import "DPI-C" -> 仍须阻断
+            res_macro_dpi = run_build(
+                "incdir:rtl:inc\ndefine:SYNTHESIS\ndefine:ENABLE_EVIL_DPI\nrtl:pp_sub.sv\nadapter:ext_pp_soc.sv\n"
+            )
+            self.assertNotEqual(res_macro_dpi.returncode, 0)
+            self.assertIn("安全红线", res_macro_dpi.stderr)
+            self.assertIn("pp_sub.sv", res_macro_dpi.stderr)
+
+            # 4) 仓内 adapter/ 即使包在 `ifndef SYNTHESIS 并传 define:SYNTHESIS -> 仍须严格阻断
+            adapter_with_dpi = ok_adapter_sv.replace(
+                "assign trap = 1'b0;",
+                'assign trap = 1\'b0;\n`ifndef SYNTHESIS\n  export "DPI-C" function adapter_dpi;\n`endif',
+            )
+            res_ad = run_build("incdir:rtl:inc\ndefine:SYNTHESIS\nrtl:pp_sub.sv\nadapter:ext_pp_soc.sv\n", adapter_with_dpi)
+            self.assertNotEqual(res_ad.returncode, 0)
+            self.assertIn("adapter 源码", res_ad.stderr)
+
+            # 5) 活跃的 // verilator public_module -> 仍须阻断
+            (ext_rtl / "pp_sub.sv").write_text(
+                "`timescale 1ns / 1ps\n// verilator public_module\nmodule pp_sub(input logic clk); wire _u = clk; endmodule\n",
+                encoding="utf-8",
+            )
+            res_pub = run_build("incdir:rtl:inc\ndefine:SYNTHESIS\nrtl:pp_sub.sv\nadapter:ext_pp_soc.sv\n")
+            self.assertNotEqual(res_pub.returncode, 0)
+            self.assertIn("安全红线", res_pub.stderr)
+
+            # 6a) 源码直接包含越界 `include -> 在预处理前即被阻断
+            (ext_rtl / "pp_sub.sv").write_text(
+                '`timescale 1ns / 1ps\n`include "../outside_secret.svh"\nmodule pp_sub(input logic clk); wire _u = clk; endmodule\n',
+                encoding="utf-8",
+            )
+            res_direct_esc = run_build("incdir:rtl:inc\ndefine:SYNTHESIS\nrtl:pp_sub.sv\nadapter:ext_pp_soc.sv\n")
+            self.assertNotEqual(res_direct_esc.returncode, 0)
+            self.assertIn("安全红线", res_direct_esc.stderr)
+            self.assertNotIn("secret_leak", res_direct_esc.stderr)
+
+            # 6b) 宏拼接构造的越界绝对路径 `include -> 即使 Verilator 解析成功，仍须被阶段 1a `line 边界检查阻断
+            (ext_rtl / "pp_sub.sv").write_text(
+                f'`timescale 1ns / 1ps\n`define BAD_INC "{secret_hdr.as_posix()}"\n`include `BAD_INC\nmodule pp_sub(input logic clk); wire _u = clk; endmodule\n',
+                encoding="utf-8",
+            )
+            res_esc = run_build("incdir:rtl:inc\ndefine:SYNTHESIS\nrtl:pp_sub.sv\nadapter:ext_pp_soc.sv\n")
+            self.assertNotEqual(res_esc.returncode, 0)
+            self.assertIn("安全红线", res_esc.stderr)
+            self.assertNotIn("secret_leak", res_esc.stderr)
+
     def test_timer_dummy_read_attack_blocked_and_workflow_verdict_hardened(self) -> None:
         import importlib.util
         import io

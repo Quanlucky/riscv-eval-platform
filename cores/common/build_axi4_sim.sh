@@ -165,6 +165,7 @@ def resolve_safe(base_dir: Path, rel_str: str, *, allow_dir: bool = False, exts:
 
 
 rtl_sources: list[str] = []
+adapter_sources: list[str] = []
 incdirs: list[str] = []
 defines: list[str] = []
 has_adapter_rtl = False
@@ -180,6 +181,7 @@ for lineno, raw_line in enumerate(flist_path.read_text(encoding="utf-8").splitli
         elif line.startswith("adapter:"):
             p = resolve_safe(adapter_dir, line[8:].strip(), exts=ALLOWED_ADAPTER_EXTS)
             rtl_sources.append(str(p))
+            adapter_sources.append(str(p))
             has_adapter_rtl = True
         elif line.startswith("incdir:rtl:"):
             d = resolve_safe(rtl_dir, line[11:].strip(), allow_dir=True)
@@ -202,41 +204,43 @@ if not rtl_sources or not has_adapter_rtl:
     print(f"[ERROR] {flist_rel} 至少需包含 1 份 adapter:<top>.sv/.v 包装源码", file=sys.stderr)
     sys.exit(1)
 
-# 源码层静态安全预扫描（同时覆盖外部上游 RTL 与仓内 adapter 包装，阻断宿主机代码注入与越界 `include）
-COMMENT_BLOCK_RE = re.compile(r"/\*.*?\*/", re.S)
-COMMENT_LINE_RE = re.compile(r"//[^\n]*")
+# 源码层静态安全预检：
+#   1) 仓内 adapter/ 包装源码始终执行严格文本扫描（即使位于未激活条件编译分支亦禁止宿主机交互原语）；
+#   2) 外部上游 rtl: 源码在此先行阻断越界/绝对路径 `include，避免预处理阶段接触宿主机任意文件；
+#      宿主机交互原语改在阶段 1a（verilator -E 预处理后）与阶段 2（生成 C++ 后）审计，
+#      以消除对未引用 incdir 头文件及未激活 `ifndef SYNTHESIS 分支的误报。
+COMMENT_RE = re.compile(r"//[^\n]*|/\*.*?\*/", re.S)
 FORBIDDEN_RTL_SRC_PATTERNS = (
     (re.compile(r"\$c(?:32|64)?\s*\("), "Verilator $c() 原始 C++ 代码嵌入原语"),
     (re.compile(r"\b(?:import|export)\s+\"DPI(?:-C)?\""), "SystemVerilog DPI-C 外部函数绑定"),
     (re.compile(r"\$system\s*\("), "Verilog $system() 宿主机命令执行系统任务"),
     (re.compile(r"\$(?:fopen|fclose|fdump|fgets|fscanf|fread|fwrite|fdisplay|fstrobe|fmonitor)\b"), "Verilog 文件 I/O 系统任务"),
     (re.compile(r"\$(?:readmem[bh]|writemem[bh])\b"), "Verilog $readmem/$writemem 任意文件读写任务"),
-    (re.compile(r"verilator\s+public|/\*\s*verilator\s+public"), "Verilator public 内部状态暴露指令"),
+    (re.compile(r"verilator[\s_]+public"), "Verilator public 内部状态暴露指令"),
 )
 UNSAFE_INCLUDE_RE = re.compile(r"`include\s+[\"<]([^\">]+)[\">]")
 
 
-def audit_rtl_source_file(fp: Path) -> None:
+def audit_raw_rtl_file(fp: Path, *, check_primitives: bool) -> None:
     raw = fp.read_text(encoding="utf-8", errors="replace")
-    stripped = COMMENT_LINE_RE.sub("", COMMENT_BLOCK_RE.sub(" ", raw))
-    for rx, desc in FORBIDDEN_RTL_SRC_PATTERNS:
-        m = rx.search(stripped)
-        if m:
-            raise ValueError(f"安全红线：RTL 源码 {fp.name} 包含禁止的宿主机交互原语 '{m.group(0)}' ({desc})")
+    stripped = COMMENT_RE.sub(" ", raw)
+    if check_primitives:
+        for rx, desc in FORBIDDEN_RTL_SRC_PATTERNS:
+            m = rx.search(stripped)
+            if m:
+                raise ValueError(f"安全红线：adapter 源码 {fp.name} 包含禁止的宿主机交互原语 '{m.group(0)}' ({desc})")
     for m_inc in UNSAFE_INCLUDE_RE.finditer(stripped):
         inc_target = m_inc.group(1).strip()
         if inc_target.startswith(("/", "\\")) or ".." in Path(inc_target).parts:
             raise ValueError(f"安全红线：RTL 源码 {fp.name} 包含越界或绝对路径 `include '{inc_target}'")
 
 
-scan_files: set[Path] = {Path(s) for s in rtl_sources}
-for inc_d in incdirs:
-    for ext in ALLOWED_RTL_EXTS:
-        scan_files.update(Path(inc_d).rglob(f"*{ext}"))
-for sf in sorted(scan_files):
+adapter_set = set(adapter_sources)
+for sf_str in sorted(set(rtl_sources)):
+    sf = Path(sf_str)
     if sf.is_file():
         try:
-            audit_rtl_source_file(sf)
+            audit_raw_rtl_file(sf, check_primitives=(sf_str in adapter_set))
         except ValueError as exc:
             print(f"[ERROR] {exc}", file=sys.stderr)
             sys.exit(1)
@@ -249,6 +253,8 @@ if not sim_main.is_file():
     sys.exit(1)
 
 out_records = [
+    f"RTL_DIR={rtl_dir}",
+    f"ADAPTER_DIR={adapter_dir}",
     f"OUT_DIR={out_dir}",
     f"TOP_MODULE={top_module}",
     f"LOG_FILE={log_file}",
@@ -266,6 +272,8 @@ sys.stdout.write("\0".join(out_records) + "\0")
 PY
 )
 
+RTL_DIR=""
+ADAPTER_DIR_RESOLVED=""
 BUILD_DIR=""
 TOP_MODULE=""
 LOG_FILE=""
@@ -277,6 +285,8 @@ RTL_SRCS=()
 
 for item in "${PARSED_ITEMS[@]}"; do
   case "$item" in
+    RTL_DIR=*) RTL_DIR="${item#RTL_DIR=}" ;;
+    ADAPTER_DIR=*) ADAPTER_DIR_RESOLVED="${item#ADAPTER_DIR=}" ;;
     OUT_DIR=*) BUILD_DIR="${item#OUT_DIR=}" ;;
     TOP_MODULE=*) TOP_MODULE="${item#TOP_MODULE=}" ;;
     LOG_FILE=*) LOG_FILE="${item#LOG_FILE=}" ;;
@@ -295,7 +305,168 @@ mkdir -p "$BUILD_DIR"
 rm -f "$BUILD_DIR/V${TOP_MODULE}"* "$BUILD_DIR/${OUT_BIN_NAME}"* "$BUILD_DIR"/*.o "$BUILD_DIR"/*.d
 
 echo "[INFO] Verilating ${CORE_NAME} via platform AXI4 TCB (topology=${BUS_TOPOLOGY}, top=${TOP_MODULE}) -> ${BUILD_DIR}/${OUT_BIN_NAME}"
-# 阶段 1：仅生成 Verilator C++ 模型源码与 Makefile（暂不执行 --build），以便对宏展开/降级后的 C++ 产物做安全审计
+# 阶段 1a：以相同 -I / -D 参数执行 verilator -E 预处理，仅审计实际参与编译的生效源码（同时拦截宏拼接绕过与传递性越界 `include）
+python3 - "$RTL_DIR" "$ADAPTER_DIR_RESOLVED" "$BUILD_DIR" \
+  "${VERILATOR_INC_ARGS[@]+"${VERILATOR_INC_ARGS[@]}"}" \
+  "${VERILATOR_DEF_ARGS[@]+"${VERILATOR_DEF_ARGS[@]}"}" \
+  -- "${RTL_SRCS[@]}" <<'PY'
+import bisect
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+rtl_dir = Path(sys.argv[1]).resolve()
+adapter_dir = Path(sys.argv[2]).resolve()
+bdir = Path(sys.argv[3]).resolve()
+rest = sys.argv[4:]
+sep = rest.index("--")
+pp_flags = rest[:sep]
+src_files = rest[sep + 1 :]
+
+LINE_DIR_RE = re.compile(r'^`line\s+(\d+)\s+"((?:\\.|[^"\\])*)"(?:\s+\d+)?\s*$')
+ERR_PATH_RE = re.compile(r"^%Error(?:-[A-Z0-9_]+)?:\s+([^:\n]+?):\d+:", re.M)
+FORBIDDEN_RTL_SRC_PATTERNS = (
+    (re.compile(r"\$c(?:32|64)?\s*\("), "Verilator $c() 原始 C++ 代码嵌入原语"),
+    (re.compile(r"\b(?:import|export)\s+\"DPI(?:-C)?\""), "SystemVerilog DPI-C 外部函数绑定"),
+    (re.compile(r"\$system\s*\("), "Verilog $system() 宿主机命令执行系统任务"),
+    (re.compile(r"\$(?:fopen|fclose|fdump|fgets|fscanf|fread|fwrite|fdisplay|fstrobe|fmonitor)\b"), "Verilog 文件 I/O 系统任务"),
+    (re.compile(r"\$(?:readmem[bh]|writemem[bh])\b"), "Verilog $readmem/$writemem 任意文件读写任务"),
+    (re.compile(r"verilator[\s_]+public"), "Verilator public 内部状态暴露指令"),
+)
+
+
+def is_within_allowed_dirs(target: Path) -> bool:
+    for base in (rtl_dir, adapter_dir):
+        try:
+            target.relative_to(base)
+            return True
+        except ValueError:
+            continue
+    return False
+
+
+def unescape_sv_string(raw: str) -> str:
+    out = bytearray()
+    i = 0
+    n = len(raw)
+    while i < n:
+        ch = raw[i]
+        if ch == "\\" and i + 1 < n:
+            nxt = raw[i + 1]
+            if nxt in "01234567":
+                j = i + 1
+                while j < min(n, i + 4) and raw[j] in "01234567":
+                    j += 1
+                out.append(int(raw[i + 1 : j], 8) & 0xFF)
+                i = j
+                continue
+            mapped = {"n": 10, "r": 13, "t": 9, "\\": 92, '"': 34}.get(nxt)
+            if mapped is not None:
+                out.append(mapped)
+                i += 2
+                continue
+        out.extend(ch.encode("utf-8"))
+        i += 1
+    return out.decode("utf-8", errors="surrogateescape")
+
+
+tmp_path = None
+try:
+    with tempfile.NamedTemporaryFile(prefix=".pp_", suffix=".sv", dir=bdir, delete=False) as tf:
+        tmp_path = Path(tf.name)
+        res = subprocess.run(
+            [
+                "verilator",
+                "-E",
+                "-Wno-WIDTH",
+                "-Wno-CASEINCOMPLETE",
+                "-Wno-UNUSED",
+                "-Wno-UNOPTFLAT",
+                *pp_flags,
+                *src_files,
+            ],
+            stdout=tf,
+            stderr=subprocess.PIPE,
+            text=True,
+            check=False,
+        )
+    if res.returncode != 0:
+        err_txt = res.stderr or ""
+        for m_ep in ERR_PATH_RE.finditer(err_txt):
+            cand = Path(m_ep.group(1).strip())
+            try:
+                rp = cand.resolve()
+            except OSError:
+                continue
+            if rp.exists() and not is_within_allowed_dirs(rp):
+                print(
+                    "[ERROR] 安全红线：预处理阶段检测到越界文件访问，已中止并隐藏详情",
+                    file=sys.stderr,
+                )
+                sys.exit(1)
+        print("[ERROR] Verilator 预处理失败，已中止构建：", file=sys.stderr)
+        if err_txt:
+            print(err_txt.rstrip(), file=sys.stderr)
+        sys.exit(res.returncode or 1)
+
+    cur_file = "<unknown>"
+    cur_line = 0
+    chunks: list[str] = []
+    offsets: list[int] = []
+    locs: list[tuple[str, int]] = []
+    pos = 0
+
+    with tmp_path.open("r", encoding="utf-8", errors="replace") as pf:
+        for raw_ln in pf:
+            m_ld = LINE_DIR_RE.match(raw_ln.rstrip("\r\n"))
+            if m_ld:
+                decoded = unescape_sv_string(m_ld.group(2))
+                try:
+                    rp = Path(decoded).resolve()
+                except OSError:
+                    print(
+                        f"[ERROR] 安全红线：预处理检测到非法文件路径 '{decoded}'",
+                        file=sys.stderr,
+                    )
+                    sys.exit(1)
+                if not is_within_allowed_dirs(rp):
+                    print(
+                        f"[ERROR] 安全红线：预处理检测到越界文件包含或 `line 路径 '{decoded}'",
+                        file=sys.stderr,
+                    )
+                    sys.exit(1)
+                cur_file = rp.name
+                cur_line = int(m_ld.group(1))
+                continue
+            offsets.append(pos)
+            locs.append((cur_file, cur_line))
+            chunks.append(raw_ln)
+            pos += len(raw_ln)
+            cur_line += 1
+
+    pp_text = "".join(chunks)
+    for rx, desc in FORBIDDEN_RTL_SRC_PATTERNS:
+        m = rx.search(pp_text)
+        if m:
+            idx = bisect.bisect_right(offsets, m.start()) - 1
+            hit_file, hit_line = locs[idx] if idx >= 0 else ("<unknown>", 0)
+            print(
+                f"[ERROR] 安全红线：预处理后的生效 RTL {hit_file}:{hit_line} 包含禁止的宿主机交互原语 '{m.group(0)}' ({desc})",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+finally:
+    if tmp_path is not None:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+PY
+
+# 阶段 1b：仅生成 Verilator C++ 模型源码与 Makefile（暂不执行 --build），以便对降级后的 C++ 产物做安全审计
 verilator \
   --cc --exe --trace \
   --Mdir "$BUILD_DIR" \
@@ -303,8 +474,8 @@ verilator \
   -o "$OUT_BIN_NAME" \
   -CFLAGS "-O3 -std=c++17 -I$REPO/cores/common -DAXI4_DUT_HEADER=\"\\\"V${TOP_MODULE}.h\\\"\" -DAXI4_DUT_CLASS=V${TOP_MODULE} -DAXI4_DEFAULT_LOG=\"\\\"${LOG_FILE}\\\"\" -DAXI4_TRAP_TAG=\"\\\"${CORE_UPPER}_TRAP\\\"\"" \
   -Wno-WIDTH -Wno-CASEINCOMPLETE -Wno-UNUSED -Wno-UNOPTFLAT \
-  "${VERILATOR_INC_ARGS[@]}" \
-  "${VERILATOR_DEF_ARGS[@]}" \
+  "${VERILATOR_INC_ARGS[@]+"${VERILATOR_INC_ARGS[@]}"}" \
+  "${VERILATOR_DEF_ARGS[@]+"${VERILATOR_DEF_ARGS[@]}"}" \
   "${RTL_SRCS[@]}" \
   "$SIM_MAIN"
 
