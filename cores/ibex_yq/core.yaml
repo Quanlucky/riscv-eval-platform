@@ -2,7 +2,7 @@ schema_version: 1
 name: ibex_yq
 display_name: "lowRISC Ibex-YQ (RV32IMC, 无 Cache, AXI4-Lite)"
 role: standard
-description: "A 线基于官方 lowRISC/ibex 源码直编的 2 级无 Cache 有序流水线处理器（RV32MFast + C 扩展 + M/U 特权 CSR + 双口 AXI4-Lite 桥接，免 FuseSoC 依赖，接入平台共享 axi4_soc_base.hpp 底座，完整支持固定访存延迟与确定性随机总线反压）。"
+description: "基于官方 lowRISC/ibex 源码直编的 2 级无 Cache 有序流水线处理器（RV32MFast + C 扩展 + M/U 特权 CSR + 双口 AXI4-Lite 桥接，免 FuseSoC 依赖，接入平台共享 axi4_soc_base.hpp 底座，完整支持固定访存延迟与确定性随机总线反压）。"
 microarch:
   bus_protocol: axi4_lite
   architecture: "2-stage in-order pipeline (RV32MFast, no cache, dual AXI4-Lite)"
