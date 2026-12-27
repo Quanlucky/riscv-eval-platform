@@ -32,3 +32,4 @@
 | 处理器核 | 上游仓库 | 锁定 Commit SHA | 许可证 | 默认外部克隆路径 | 当前定位 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **YosysHQ PicoRV32** | https://github.com/YosysHQ/picorv32 | `ef203c2b0a3fb793280f5114941416c425c5b461` | **ISC** | `../_picorv32_local` (`PICORV32_DIR`) | 内置统一 AXI4 冒烟与对比基线核 (`cores/picorv32/`) |
+| **SpinalHDL VexRiscv-YQ** | https://github.com/Quanlucky/vexriscv-yq-rtl | `84bb05b84a2020981227c5341d1c6f220e4cfa04` | **MIT** | `../_vexriscv_yq_local` (`VEXRISCV_YQ_DIR`) | VexRiscv RV32IMC 声明式双口 AXI4适配。生成源版本 `baf7dc82f855eddaf5b0a20a6802c526f127e38a` |

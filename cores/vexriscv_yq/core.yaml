@@ -1,0 +1,58 @@
+schema_version: 1
+name: vexriscv_yq
+display_name: "SpinalHDL VexRiscv-YQ (RV32IMC, 无 Cache, AXI4-Lite)"
+role: standard
+description: "A 线由锁定的 SpinalHDL/VexRiscv 源码预生成的 5 级全旁路无 Cache 有序流水线处理器（RV32IMC + 完整 M-mode CSR 含 ebreak/ecall + 双口 AXI4-Lite 桥接，零 $readmemb 依赖，直接使用平台统一 0x0002_0000/0x0003_0000 MMIO 地址，与 Ibex 无 Cache 同条件公平横评）。"
+microarch:
+  bus_protocol: axi4_lite
+  architecture: "5-stage in-order pipeline (fully bypassed, no cache, dual AXI4-Lite)"
+  language: Verilog
+  params:
+    pipeline_stages: 5
+    bypass: true
+    shifter: "FullBarrelShifterPlugin"
+    mulDiv: true
+    compressedGen: true
+    prediction: "NONE"
+    earlyBranch: false
+    ebreakGen: true
+    busProtocol: "dual_axi4_lite"
+  cache:
+    has_cache: false
+    icache_kb: 0
+    dcache_kb: 0
+    policy: none
+    label: "无 Cache"
+source:
+  upstream: "https://github.com/Quanlucky/vexriscv-yq-rtl"
+  commit: "84bb05b84a2020981227c5341d1c6f220e4cfa04"
+  license: MIT
+  local_env: VEXRISCV_YQ_DIR
+  default_local_dir: "../_vexriscv_yq_local"
+isa:
+  xlen: 32
+  default_march: rv32imc_zicsr
+  mabi: ilp32
+  extensions: [I, M, C, Zicsr, Zifencei, Zicntr]
+  priv_modes: [M]
+memory_map:
+  ram_base: 0x00100000
+  ram_size: 0x00100000
+  entry: 0x00100080
+  uart_out: 0x00020000
+  halt_addr: 0x00020008
+  timer_base: 0x00030000
+sim:
+  backend: verilator
+  run_script: flow/run_axi4_core.sh
+  bus_topology: dual
+  top_module: vexriscv_yq_soc
+  rtl_filelist: cores/vexriscv_yq/adapter/rtl_files.f
+  log_file: vexriscv_yq_sim.log
+  timeout_regex: 'Simulation timeout of \d+ cycles reached'
+  cycle_scale: 1
+metrics_support:
+  cycles_source: mmio_timer
+  instret_source: minstret
+provenance:
+  submission_mode: open_upstream_pinned
