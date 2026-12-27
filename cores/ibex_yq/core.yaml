@@ -1,0 +1,55 @@
+schema_version: 1
+name: ibex_yq
+display_name: "lowRISC Ibex-YQ (RV32IMC, 无 Cache, AXI4-Lite)"
+role: standard
+description: "A 线基于官方 lowRISC/ibex 源码直编的 2 级无 Cache 有序流水线处理器（RV32MFast + C 扩展 + M/U 特权 CSR + 双口 AXI4-Lite 桥接，免 FuseSoC 依赖，接入平台共享 axi4_soc_base.hpp 底座，完整支持固定访存延迟与确定性随机总线反压）。"
+microarch:
+  bus_protocol: axi4_lite
+  architecture: "2-stage in-order pipeline (RV32MFast, no cache, dual AXI4-Lite)"
+  language: SystemVerilog
+  params:
+    RV32M: "RV32MFast"
+    RegFile: "RegFileFF"
+    BranchTargetALU: false
+    WritebackStage: false
+    BranchPredictor: false
+    busProtocol: "dual_axi4_lite"
+  cache:
+    has_cache: false
+    icache_kb: 0
+    dcache_kb: 0
+    policy: none
+    label: "无 Cache"
+source:
+  upstream: "https://github.com/lowRISC/ibex"
+  commit: "743aa1ac58a274d569e91814fc1b53e54ff804dd"
+  license: Apache-2.0
+  local_env: IBEX_YQ_DIR
+  default_local_dir: "../_ibex_yq_local"
+isa:
+  xlen: 32
+  default_march: rv32imc_zicsr
+  mabi: ilp32
+  extensions: [I, M, C, Zicsr, Zifencei, Zicntr]
+  priv_modes: [M, U]
+memory_map:
+  ram_base: 0x00100000
+  ram_size: 0x00100000
+  entry: 0x00100080
+  uart_out: 0x00020000
+  halt_addr: 0x00020008
+  timer_base: 0x00030000
+sim:
+  backend: verilator
+  run_script: flow/run_axi4_core.sh
+  bus_topology: dual
+  top_module: ibex_yq_soc
+  rtl_filelist: cores/ibex_yq/adapter/rtl_files.f
+  log_file: ibex_yq_sim.log
+  timeout_regex: 'Simulation timeout of \d+ cycles reached'
+  cycle_scale: 1
+metrics_support:
+  cycles_source: mmio_timer
+  instret_source: minstret
+provenance:
+  submission_mode: open_upstream_pinned
