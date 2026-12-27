@@ -51,21 +51,61 @@ def is_smoke_trigger_path(rel_path: str) -> bool:
     return any(norm.startswith(prefix) for prefix in SMOKE_TRIGGER_PREFIXES)
 
 
-def _git_pr_changed_files(repo_root: Path, base_ref: str) -> list[str] | None:
-    """获取 PR 相对 origin/<base_ref> 的变更文件列表；若 git diff 失败则返回 None 以便安全回退。"""
-    subprocess.run(
-        ["git", "fetch", "--no-tags", "--depth=1", "origin", base_ref],
+def _has_merge_base(repo_root: Path, ref_a: str, ref_b: str) -> bool:
+    mb = subprocess.run(
+        ["git", "merge-base", ref_a, ref_b],
         cwd=repo_root,
+        capture_output=True,
         check=False,
     )
+    return mb.returncode == 0
+
+
+def _ensure_unshallow_if_needed(repo_root: Path) -> None:
+    sh = subprocess.run(
+        ["git", "rev-parse", "--is-shallow-repository"],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if sh.returncode == 0 and sh.stdout.strip().lower() == "true":
+        subprocess.run(
+            ["git", "fetch", "--no-tags", "--unshallow", "origin"],
+            cwd=repo_root,
+            capture_output=True,
+            check=False,
+        )
+
+
+def _git_pr_changed_files(repo_root: Path, base_ref: str) -> list[str] | None:
+    """获取 PR 相对 origin/<base_ref> 的变更文件列表。
+
+    仅在本地缺少 origin/<base_ref> 或无法计算 merge-base 时才补拉远端历史，
+    且禁止使用 --depth=1（避免把 origin/<base_ref> 截断为无父节点导致 no merge base）。
+    """
+    ref = (base_ref or "").strip()
+    if not ref or ref.startswith("-") or ".." in ref or not re.fullmatch(r"[A-Za-z0-9._/-]+", ref):
+        return None
+    remote_ref = f"origin/{ref}"
+    if not _has_merge_base(repo_root, remote_ref, "HEAD"):
+        _ensure_unshallow_if_needed(repo_root)
+        subprocess.run(
+            ["git", "fetch", "--no-tags", "origin", f"+refs/heads/{ref}:refs/remotes/origin/{ref}"],
+            cwd=repo_root,
+            capture_output=True,
+            check=False,
+        )
     proc = subprocess.run(
-        ["git", "diff", "--name-only", f"origin/{base_ref}...HEAD"],
+        ["git", "diff", "--name-only", f"{remote_ref}...HEAD"],
         cwd=repo_root,
         capture_output=True,
         text=True,
         check=False,
     )
     if proc.returncode != 0:
+        err = (proc.stderr or "").strip()
+        print(f"[WARN] git diff --name-only {remote_ref}...HEAD failed (rc={proc.returncode}): {err}", file=sys.stderr)
         return None
     return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
 
@@ -82,8 +122,9 @@ def _git_push_changed_files(repo_root: Path, push_before: str) -> list[str] | No
         check=False,
     )
     if exists.returncode != 0:
+        _ensure_unshallow_if_needed(repo_root)
         subprocess.run(
-            ["git", "fetch", "--no-tags", "--depth=1", "origin", before],
+            ["git", "fetch", "--no-tags", "origin", before],
             cwd=repo_root,
             capture_output=True,
             check=False,
@@ -96,6 +137,8 @@ def _git_push_changed_files(repo_root: Path, push_before: str) -> list[str] | No
         check=False,
     )
     if proc.returncode != 0:
+        err = (proc.stderr or "").strip()
+        print(f"[WARN] git diff --name-only {before}..HEAD failed (rc={proc.returncode}): {err}", file=sys.stderr)
         return None
     return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
 
@@ -117,6 +160,7 @@ def detect_ci_targets(
     candidates: list[str] = []
     notes: list[str] = []
     need_smoke = True
+    diff_unavailable = False
     smoke_reason = "默认执行基线冒烟"
 
     if event == "workflow_dispatch":
@@ -141,6 +185,7 @@ def detect_ci_targets(
 
         evt_label = "PR" if event == "pull_request" else "Push"
         if diff_files is None:
+            diff_unavailable = True
             need_smoke = True
             smoke_reason = f"无法获取 {evt_label} diff 文件清单（或首次初始化推送），安全回退为执行 PicoRV32 基线冒烟"
         else:
@@ -212,6 +257,7 @@ def detect_ci_targets(
         "has_cores": bool(runnable),
         "cores": runnable if runnable else ["__none__"],
         "runnable_cores": runnable,
+        "diff_unavailable": diff_unavailable,
         "smoke_reason": smoke_reason,
         "notes": notes,
     }
@@ -219,13 +265,25 @@ def detect_ci_targets(
 
 def main() -> int:
     repo_root = Path.cwd().resolve()
+    event_name = os.environ.get("EVENT_NAME", "").strip()
     res = detect_ci_targets(
         repo_root=repo_root,
-        event=os.environ.get("EVENT_NAME", ""),
+        event=event_name,
         base_ref=os.environ.get("BASE_REF", ""),
         manual_core=os.environ.get("MANUAL_CORE", ""),
         push_before=os.environ.get("PUSH_BEFORE", ""),
     )
+
+    if event_name == "pull_request" and res.get("diff_unavailable"):
+        msg = "[ERROR] 无法解析 PR 相对目标分支的变更文件列表，拒绝静默跳过新核门禁（fail-closed）。"
+        print(msg, file=sys.stderr)
+        summary_file = os.environ.get("GITHUB_STEP_SUMMARY")
+        if summary_file:
+            with Path(summary_file).open("a", encoding="utf-8") as sf:
+                sf.write("## PR 变更检测失败（fail-closed）\n\n")
+                sf.write("\n".join(res["notes"]) + "\n")
+                sf.write(f"\n- {msg}\n")
+        return 1
 
     need_smoke_str = "true" if res["need_smoke"] else "false"
     has_cores_str = "true" if res["has_cores"] else "false"

@@ -236,6 +236,78 @@ class TestCIDetectTargets(unittest.TestCase):
             changed_files=None,
         )
         self.assertTrue(res["need_smoke"])
+        self.assertTrue(res["diff_unavailable"])
+
+    def test_pr_git_diff_with_advanced_main_and_shallow_clone(self) -> None:
+        import os
+        import subprocess
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory(prefix="ci_detect_pr_adv_") as td:
+            p = Path(td)
+            git_env = {
+                **os.environ,
+                "GIT_AUTHOR_NAME": "test",
+                "GIT_AUTHOR_EMAIL": "test@example.com",
+                "GIT_COMMITTER_NAME": "test",
+                "GIT_COMMITTER_EMAIL": "test@example.com",
+            }
+            remote = p / "remote.git"
+            work = p / "work"
+            subprocess.run(["git", "init", "--bare", "-q", str(remote)], check=True)
+            subprocess.run(["git", "clone", "-q", str(remote), str(work)], check=True)
+            (work / "README.md").write_text("base\n", encoding="utf-8")
+            subprocess.run(["git", "add", "README.md"], cwd=work, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "base"], cwd=work, env=git_env, check=True)
+            subprocess.run(["git", "push", "-q", "origin", "HEAD:main"], cwd=work, check=True)
+
+            # 创建纯新核 PR（基于旧 main）并生成 refs/pull/4/merge
+            subprocess.run(["git", "checkout", "-q", "-b", "feat/demo_pr"], cwd=work, check=True)
+            self._make_mock_repo(work, ["demo_pr"])
+            subprocess.run(["git", "add", "cores/demo_pr", "flow/run_demo_pr.sh"], cwd=work, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "add demo_pr"], cwd=work, env=git_env, check=True)
+            subprocess.run(["git", "checkout", "-q", "main"], cwd=work, check=True)
+            subprocess.run(["git", "merge", "-q", "--no-ff", "feat/demo_pr", "-m", "pr merge"], cwd=work, env=git_env, check=True)
+            subprocess.run(["git", "push", "-q", "origin", "HEAD:refs/pull/4/merge"], cwd=work, check=True)
+
+            # 模拟 main 在 PR 打开后继续前进（合入其他平台修复 PR）
+            subprocess.run(["git", "reset", "-q", "--hard", "HEAD~1"], cwd=work, check=True)
+            (work / "platform").mkdir(exist_ok=True)
+            (work / "platform" / "dummy.py").write_text("# main advanced\n", encoding="utf-8")
+            subprocess.run(["git", "add", "platform/dummy.py"], cwd=work, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "main advance"], cwd=work, env=git_env, check=True)
+            subprocess.run(["git", "push", "-q", "origin", "HEAD:main"], cwd=work, check=True)
+
+            # 场景 A：完整历史（fetch-depth: 0）下不得再被 --depth=1 截断 origin/main
+            ci_full = p / "ci_full"
+            subprocess.run(["git", "init", "-q", str(ci_full)], check=True)
+            subprocess.run(["git", "remote", "add", "origin", remote.as_uri()], cwd=ci_full, check=True)
+            subprocess.run(["git", "fetch", "-q", "--no-tags", "origin", "+refs/heads/main:refs/remotes/origin/main", "+refs/pull/4/merge:refs/remotes/pull/4/merge"], cwd=ci_full, check=True)
+            subprocess.run(["git", "checkout", "-q", "--detach", "refs/remotes/pull/4/merge"], cwd=ci_full, check=True)
+            res_full = ci_detect.detect_ci_targets(ci_full, event="pull_request", base_ref="main")
+            self.assertFalse(res_full["diff_unavailable"])
+            self.assertFalse(res_full["need_smoke"])
+            self.assertTrue(res_full["has_cores"])
+            self.assertEqual(res_full["runnable_cores"], ["demo_pr"])
+
+            # 场景 B：仅浅克隆 refs/pull/4/merge 且本地无 origin/main -> 自动 unshallow 并无 --depth=1 补拉
+            ci_shallow = p / "ci_shallow"
+            subprocess.run(["git", "init", "-q", str(ci_shallow)], check=True)
+            subprocess.run(["git", "remote", "add", "origin", remote.as_uri()], cwd=ci_shallow, check=True)
+            subprocess.run(["git", "fetch", "-q", "--no-tags", "--depth=1", "origin", "+refs/pull/4/merge:refs/remotes/pull/4/merge"], cwd=ci_shallow, check=True)
+            subprocess.run(["git", "checkout", "-q", "--detach", "refs/remotes/pull/4/merge"], cwd=ci_shallow, check=True)
+            res_sh = ci_detect.detect_ci_targets(ci_shallow, event="pull_request", base_ref="main")
+            self.assertFalse(res_sh["diff_unavailable"])
+            self.assertFalse(res_sh["need_smoke"])
+            self.assertTrue(res_sh["has_cores"])
+            self.assertEqual(res_sh["runnable_cores"], ["demo_pr"])
+
+            # 场景 C：pull_request CLI 无法获取 diff 时必须 fail-closed（返回非零退出码 1）
+            with (
+                mock.patch.dict(os.environ, {"EVENT_NAME": "pull_request", "BASE_REF": "", "GITHUB_OUTPUT": "", "GITHUB_STEP_SUMMARY": ""}, clear=False),
+                mock.patch.object(Path, "resolve", return_value=REPO_ROOT),
+            ):
+                self.assertEqual(ci_detect.main(), 1)
 
 
 class TestRunnerCoreLogic(unittest.TestCase):
@@ -743,6 +815,134 @@ class TestSceneAProvenance(unittest.TestCase):
             )
             self.assertFalse(ok_tamper)
             self.assertTrue(any(c["check"] == "sim_binary_sha256" and c["status"] == "FAIL" for c in checks_tamper))
+
+    def test_resolve_and_verify_sandbox_sim_cache_and_symlink_rejection(self) -> None:
+        import os
+        import subprocess
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory(prefix="prov_sb_sim_") as td:
+            td_p = Path(td)
+            fake_repo = td_p / "repo"
+            core_name = "sb_core"
+            cdir = fake_repo / "cores" / core_name
+            (cdir / "adapter").mkdir(parents=True)
+            (fake_repo / "cores" / "common").mkdir(parents=True)
+            (fake_repo / "cores" / "common" / "axi4_soc_base.hpp").write_text("// base\n", encoding="utf-8")
+            (fake_repo / "flow").mkdir(parents=True)
+            (fake_repo / "flow" / "run_axi4_core.sh").write_text("#!/usr/bin/env bash\n", encoding="utf-8")
+            (fake_repo / "platform").mkdir(parents=True)
+            (fake_repo / "platform" / "dummy.py").write_text("# mock\n", encoding="utf-8")
+            (cdir / "adapter" / "rtl_files.f").write_text("rtl:top.v\nadapter:sb_core_soc.sv\n", encoding="utf-8")
+            (cdir / "adapter" / "sb_core_soc.sv").write_text("module sb_core_soc; endmodule\n", encoding="utf-8")
+
+            # 创建外部 git 上游 RTL 仓
+            rtl_dir = td_p / "rtl"
+            rtl_dir.mkdir()
+            git_env = {
+                **os.environ,
+                "GIT_AUTHOR_NAME": "test",
+                "GIT_AUTHOR_EMAIL": "test@example.com",
+                "GIT_COMMITTER_NAME": "test",
+                "GIT_COMMITTER_EMAIL": "test@example.com",
+            }
+            subprocess.run(["git", "init", "-q"], cwd=rtl_dir, check=True)
+            (rtl_dir / "top.v").write_text("module top; endmodule\n", encoding="utf-8")
+            subprocess.run(["git", "add", "top.v"], cwd=rtl_dir, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=rtl_dir, env=git_env, check=True)
+            pinned = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=rtl_dir, text=True).strip()
+
+            # 在 fake_repo/build/.sandbox_sim/<core>/ 放置仿真器，并故意在 core.yaml sim.env 注入 *_SIM 诱饵
+            decoy = td_p / "decoy_sim"
+            decoy.write_bytes(b"\x7fELF-decoy")
+            sb_dir = fake_repo / "build" / ".sandbox_sim" / core_name
+            sb_dir.mkdir(parents=True)
+            sim_bin = sb_dir / f"V{core_name}_soc"
+            sim_bin.write_bytes(b"\x7fELF-real-sandbox-sim")
+
+            core_doc = copy.deepcopy(
+                yaml.safe_load((REPO_ROOT / "cores" / "picorv32" / "core.yaml").read_text(encoding="utf-8"))
+            )
+            core_doc["name"] = core_name
+            core_doc["display_name"] = "Sandbox Core"
+            core_doc["description"] = "Mock core for sandbox sim cache provenance test."
+            core_doc["source"] = {
+                "upstream": "https://github.com/example/sb_core",
+                "commit": pinned,
+                "license": "MIT",
+            }
+            core_doc["sim"]["backend"] = "verilator"
+            core_doc["sim"]["run_script"] = "flow/run_axi4_core.sh"
+            core_doc["sim"]["bus_topology"] = "single"
+            core_doc["sim"]["top_module"] = "sb_core_soc"
+            core_doc["sim"]["rtl_filelist"] = f"cores/{core_name}/adapter/rtl_files.f"
+            core_doc["sim"].pop("env", None)
+            core_yaml = cdir / "core.yaml"
+            core_yaml.write_text(yaml.safe_dump(core_doc), encoding="utf-8")
+            bdir = fake_repo / "build" / core_name
+            bdir.mkdir(parents=True)
+            (bdir / "results.json").write_text("{}", encoding="utf-8")
+
+            decoy_doc = copy.deepcopy(core_doc)
+            decoy_doc["sim"]["env"] = {"SB_CORE_SIM": str(decoy)}
+
+            with (
+                mock.patch.object(provenance, "REPO_ROOT", fake_repo),
+                mock.patch.dict(os.environ, {}, clear=True),
+            ):
+                # 1) resolve_sim_binary 忽略 sim.env 诱饵（即便绕过 Schema），命中 build/.sandbox_sim/<core>/
+                resolved = provenance.resolve_sim_binary(decoy_doc)
+                self.assertEqual(resolved, sim_bin.resolve())
+
+                # 2) generate_provenance --strict 成功绑定相对路径与正确 SHA-256
+                out_p = bdir / "provenance.json"
+                doc, _ = provenance.generate_provenance(
+                    core_name=core_name,
+                    rtl_dir=rtl_dir,
+                    build_dir=bdir,
+                    out_path=out_p,
+                    strict=True,
+                    core_yaml_override=core_yaml,
+                    env={},
+                )
+                self.assertEqual(doc["simulator"]["binary_path"], f"build/.sandbox_sim/{core_name}/V{core_name}_soc")
+                self.assertEqual(doc["simulator"]["binary_sha256"], provenance.sha256_file(sim_bin))
+
+                # 3) verify_provenance 正常通过；<external>/ 回退探测 build/.sandbox_sim/<core>/ 亦通过
+                ok, checks = provenance.verify_provenance(out_p, rtl_dir=rtl_dir, check_artifacts=True, build_dir=bdir)
+                self.assertTrue(ok, f"Expected pass: {checks}")
+                self.assertTrue(any(c["check"] == "sim_binary_sha256" and c["status"] == "PASS" for c in checks))
+
+                ext_doc = copy.deepcopy(doc)
+                ext_doc["simulator"]["binary_path"] = f"<external>/V{core_name}_soc"
+                ext_doc["provenance_digest_sha256"] = provenance.compute_provenance_digest(ext_doc)
+                ext_p = bdir / "provenance_ext.json"
+                ext_p.write_text(json.dumps(ext_doc, indent=2), encoding="utf-8")
+                ok_ext, checks_ext = provenance.verify_provenance(ext_p, rtl_dir=rtl_dir, check_artifacts=True, build_dir=bdir)
+                self.assertTrue(ok_ext, f"Expected external fallback pass: {checks_ext}")
+                self.assertTrue(any(c["check"] == "sim_binary_sha256" and c["status"] == "PASS" for c in checks_ext))
+
+                # 4) 二进制篡改必须失败
+                sim_bin.write_bytes(b"\x7fELF-tampered")
+                ok_bad, checks_bad = provenance.verify_provenance(out_p, rtl_dir=rtl_dir, check_artifacts=True, build_dir=bdir)
+                self.assertFalse(ok_bad)
+                self.assertTrue(any(c["check"] == "sim_binary_sha256" and c["status"] == "FAIL" for c in checks_bad))
+
+                # 5) 替换为符号链接必须拒绝（无论 resolve 或 verify 或 <external>/ 回退）
+                if hasattr(os, "symlink"):
+                    sim_bin.unlink()
+                    try:
+                        os.symlink(decoy, sim_bin)
+                    except OSError:
+                        pass
+                    else:
+                        self.assertIsNone(provenance.resolve_sim_binary(core_doc))
+                        ok_sym, checks_sym = provenance.verify_provenance(out_p, rtl_dir=rtl_dir, check_artifacts=True, build_dir=bdir)
+                        self.assertFalse(ok_sym)
+                        self.assertTrue(any(c["check"] == "sim_binary_sha256" and c["status"] == "FAIL" for c in checks_sym))
+                        ok_ext_sym, checks_ext_sym = provenance.verify_provenance(ext_p, rtl_dir=rtl_dir, check_artifacts=True, build_dir=bdir)
+                        self.assertFalse(ok_ext_sym)
+                        self.assertTrue(any(c["check"] == "sim_binary_sha256" and c["status"] == "FAIL" for c in checks_ext_sym))
 
 
 class TestRV32UCRvcSuiteSelection(unittest.TestCase):
