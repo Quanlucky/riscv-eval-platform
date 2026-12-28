@@ -65,6 +65,7 @@ jobs:
       - name: Contestant PR boundary & adapter anti-cheat policy check
         env:
           BASE_REF: ${{ github.base_ref }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
         run: python3 scripts/check_pr_policy.py
 
       - name: Validate all core.yaml, suite & test.yaml schemas

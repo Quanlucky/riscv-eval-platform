@@ -654,6 +654,7 @@ def verify_host_timer_integrity(
     *,
     suite: str = "custom",
     require_host_telemetry: bool = False,
+    overhead_scale: float = 1.0,
 ) -> str | None:
     """核验被测程序串口上报的周期数与主机 C++ 底座真实仿真拍数/MMIO 采样时间戳是否一致。
 
@@ -694,9 +695,10 @@ def verify_host_timer_integrity(
             f"[ANTI_CHEAT] 上报周期数 ({reported_cycles}) 超出主机计时器首末采样跨度 ({t_span})"
         )
 
-    # 性能基准赛道 (CoreMark / Embench-IoT / riscv_benchmarks) 强制绑定首末总跨度与真实总执行拍数下界，
-    # 彻底封死顶层 RTL 插入早期虚读对 (samples[1]-samples[0]) 或吞掉末次读取刷万倍虚假性能分的攻击
+    # 性能基准赛道 (CoreMark / Embench-IoT / riscv_benchmarks) 强制绑定首末总跨度及起停表前后开销上下界，
+    # 封死顶层 RTL 插入早期虚读对、延迟首次读表或提前截断末次读表刷虚假性能分的攻击
     if suite in PERF_SUITES:
+        eff_scale = max(1.0, float(overhead_scale)) if math.isfinite(overhead_scale) else 1.0
         if t_reads > 8:
             return (
                 f"[ANTI_CHEAT] 性能基准预期仅首尾读取 TIMER_MTIME，但主机观测到异常高频读取 ({t_reads} 次 > 8)"
@@ -708,14 +710,45 @@ def verify_host_timer_integrity(
                     f"[ANTI_CHEAT] 性能基准上报周期 ({reported_cycles}) 与主机计时器首末总跨度 ({t_span}) 不一致"
                     "（疑似注入中间虚读截断计时窗口）"
                 )
-        if (
+        if exec_cycles is not None and t_samples and len(t_samples) >= 2:
+            first_read_cycle = int(t_samples[0])
+            last_read_cycle = int(t_samples[-1])
+            if exec_cycles < last_read_cycle:
+                return (
+                    f"[ANTI_CHEAT] 主机真实总拍数 ({exec_cycles}) 小于末次 TIMER_MTIME 采样拍数 ({last_read_cycle})"
+                )
+            pre_cycles = first_read_cycle
+            post_cycles = exec_cycles - last_read_cycle
+            max_pre = int(120_000 * eff_scale)
+            max_post = int(80_000 * eff_scale)
+            if pre_cycles > max_pre or (
+                exec_cycles >= 50_000
+                and pre_cycles > max(int(60_000 * eff_scale), int(exec_cycles * 0.35))
+            ):
+                return (
+                    f"[ANTI_CHEAT] 起表前非计时窗口拍数异常偏高 (pre_cycles={pre_cycles}, exec_cycles={exec_cycles}，"
+                    "疑似顶层延迟外部 TIMER_MTIME 首次读取)"
+                )
+            if post_cycles > max_post:
+                return (
+                    f"[ANTI_CHEAT] 停表后非计时窗口拍数异常偏高 (post_cycles={post_cycles}, exec_cycles={exec_cycles}，"
+                    "疑似顶层提前截断外部 TIMER_MTIME 读取)"
+                )
+            if exec_cycles >= 10_000 and (pre_cycles + post_cycles) > max(
+                int(80_000 * eff_scale), int(exec_cycles * 0.5)
+            ):
+                return (
+                    f"[ANTI_CHEAT] 起表前/停表后非计时窗口拍数异常偏高 (pre={pre_cycles}, post={post_cycles}, "
+                    f"exec={exec_cycles}，疑似顶层延迟或提前截断外部 TIMER_MTIME 读取)"
+                )
+        elif (
             exec_cycles is not None
-            and (exec_cycles - reported_cycles) > 200000
-            and reported_cycles * 10 < exec_cycles
+            and exec_cycles >= 10_000
+            and (exec_cycles - reported_cycles) > max(int(80_000 * eff_scale), int(exec_cycles * 0.5))
         ):
             return (
                 f"[ANTI_CHEAT] 性能基准上报周期 ({reported_cycles}) 占主机真实执行总拍数 ({exec_cycles}) 比例异常偏低"
-                "（疑似顶层拦截末次 TIMER_MTIME 读取或将核心计算移出计时窗口）"
+                "（疑似顶层拦截或延迟外部 TIMER_MTIME 读取）"
             )
 
     if t_samples and len(t_samples) >= 2:
@@ -752,6 +785,23 @@ def load_validator(schema_path: Path) -> Draft202012Validator:
     return Draft202012Validator(schema)
 
 
+def _find_non_finite_floats(obj: Any, prefix: str = "") -> list[str]:
+    """递归拦截 YAML 解析出的 .inf / -.inf / .nan 非有限浮点数，防止溢出或非法 JSON 污染。"""
+    bad: list[str] = []
+    if isinstance(obj, float):
+        if not math.isfinite(obj):
+            bad.append(f"{prefix or '<root>'}: 禁止非有限浮点数 ({obj!r})")
+    elif isinstance(obj, dict):
+        for k, v in obj.items():
+            sub = f"{prefix}/{k}" if prefix else str(k)
+            bad.extend(_find_non_finite_floats(v, sub))
+    elif isinstance(obj, list):
+        for idx, v in enumerate(obj):
+            sub = f"{prefix}[{idx}]"
+            bad.extend(_find_non_finite_floats(v, sub))
+    return bad
+
+
 def load_core_config(
     core_name: str,
     core_yaml_override: Path | None = None,
@@ -765,11 +815,18 @@ def load_core_config(
         doc = yaml.safe_load(yaml_path.read_text(encoding="utf-8"))
     except (yaml.YAMLError, UnicodeDecodeError) as exc:
         raise ValueError(f"core.yaml 解析失败 ({yaml_path}): {exc}") from exc
+    nf_errs = _find_non_finite_floats(doc)
+    if nf_errs:
+        raise ValueError(f"core.yaml 包含非法非有限浮点数 ({yaml_path}): {'; '.join(nf_errs)}")
     validator = load_validator(CORE_SCHEMA_PATH)
     errs = sorted(validator.iter_errors(doc), key=lambda e: list(e.path))
     if errs:
         details = "; ".join(f"{'/'.join(map(str, e.path)) or '<root>'}: {e.message}" for e in errs)
         raise ValueError(f"core.yaml 校验失败 ({yaml_path}): {details}")
+    if core_yaml_override is None and doc.get("name") != core_name:
+        raise ValueError(
+            f"core.yaml name={doc.get('name')!r} 与目录名 {core_name!r} 不一致 ({yaml_path})"
+        )
 
     isa_doc = doc["isa"]
     xlen = int(isa_doc.get("xlen", 32))
@@ -1451,12 +1508,32 @@ def run_one(
             must_have_telemetry = (not no_run) and (
                 core_cfg.run_script.name in ("run_axi4_core.sh", "run_picorv32.sh")
             )
+            mem_cfg_chk = doc.get("memory") or {}
+            eff_lat_chk = (
+                mem_latency
+                if mem_latency is not None
+                else max(0, int(mem_cfg_chk.get("read_latency_cycles", 1)) - 1)
+            )
+            eff_seed_chk = (
+                mem_stall_seed
+                if mem_stall_seed is not None
+                else int(mem_cfg_chk.get("stall_seed", 0))
+            )
+            eff_smax_chk = (
+                mem_stall_max
+                if mem_stall_max is not None
+                else (int(mem_cfg_chk["stall_max_cycles"]) if "stall_max_cycles" in mem_cfg_chk else None)
+            )
+            eff_wait_scale = 1.0 + eff_lat_chk + (
+                (eff_smax_chk if eff_smax_chk is not None else 3) * 0.75 if eff_seed_chk > 0 else 0.0
+            )
             timer_err = verify_host_timer_integrity(
                 cycles,
                 host_telemetry,
                 cycles_source=core_cfg.cycles_source,
                 suite=suite,
                 require_host_telemetry=must_have_telemetry,
+                overhead_scale=max(1.0, core_cfg.cycle_scale * eff_wait_scale),
             )
             if timer_err:
                 status = ST_FAIL_SIM

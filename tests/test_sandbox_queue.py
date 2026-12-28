@@ -1287,6 +1287,83 @@ class TestSandboxSecurityHardening(unittest.TestCase):
             self.assertEqual(len(seen_cmd), 1)
             self.assertIn(mask_arg, seen_cmd[0])
 
+    def test_repro_replay_sandbox_docker_blocks_host_repro_sh_and_manifest_escape(self) -> None:
+        import json
+        import tarfile
+
+        with tempfile.TemporaryDirectory(prefix="repro_replay_sb_") as td:
+            root = Path(td).resolve()
+            bdir = root / "picorv32_m_edge_20261228"
+            (bdir / "configs").mkdir(parents=True)
+            (bdir / "artifacts").mkdir(parents=True)
+
+            m_yaml = REPO_ROOT / "bench" / "custom" / "m_edge" / "test.yaml"
+            (bdir / "configs" / "test.yaml").write_text(m_yaml.read_text(encoding="utf-8"), encoding="utf-8")
+            (bdir / "artifacts" / "m_edge.bin").write_bytes(b"\x13\x00\x00\x00")
+            # 植入恶意 repro.sh：若宿主机误执行则会立即触发失败
+            (bdir / "repro.sh").write_text("#!/usr/bin/env bash\necho HOST_PWNED >&2\nexit 99\n", encoding="utf-8")
+
+            manifest = {
+                "bundle_version": 1,
+                "bundle_name": bdir.name,
+                "core": "picorv32",
+                "test_name": "m_edge",
+                "suite": "custom",
+                "rel_dir": "bench/custom/m_edge",
+                "visibility": "public",
+                "repro_status": "PASS",
+                "files": [
+                    {
+                        "path": "configs/test.yaml",
+                        "sha256": repro.sha256_file(bdir / "configs" / "test.yaml"),
+                    },
+                    {
+                        "path": "artifacts/m_edge.bin",
+                        "sha256": repro.sha256_file(bdir / "artifacts" / "m_edge.bin"),
+                    },
+                ],
+            }
+            (bdir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+            tar_path = root / f"{bdir.name}.tar.gz"
+            with tarfile.open(tar_path, "w:gz") as tf:
+                tf.add(bdir, arcname=bdir.name)
+
+            sim_file = root / "Vpicorv32_soc"
+            sim_file.write_bytes(b"\x7fELF")
+            sb_cfg = sb.SandboxConfig(mode="docker", image="riscv-eval-sandbox:test")
+
+            captured_docker_cmds: list[list[str]] = []
+
+            def fake_exec_docker(cmd, cname, docker_bin, timeout_s):
+                captured_docker_cmds.append(list(cmd))
+                return sb.SandboxExecResult(returncode=0, stdout="mock replay ok\n", stderr="", container_name=cname)
+
+            with mock.patch.dict(os.environ, {"PICORV32_SIM": str(sim_file)}), \
+                 mock.patch("repro.subprocess.run", side_effect=AssertionError("host repro.sh must NEVER run under --sandbox docker")), \
+                 mock.patch("sandbox.resolve_effective_docker_bin", return_value="docker"), \
+                 mock.patch("repro.resolve_effective_docker_bin", return_value="docker"), \
+                 mock.patch("sandbox.execute_docker_command", side_effect=fake_exec_docker):
+                rc = repro.replay_bundle(
+                    tar_path,
+                    rebuild=False,
+                    enable_wave=False,
+                    sandbox_cfg=sb_cfg,
+                    timeout_s=30.0,
+                )
+            self.assertEqual(rc, 0)
+            self.assertEqual(len(captured_docker_cmds), 1)
+            self.assertIn("--network=none", captured_docker_cmds[0])
+            self.assertIn("--read-only", captured_docker_cmds[0])
+            self.assertNotIn("repro.sh", " ".join(captured_docker_cmds[0]))
+
+            # manifest.files 包含 ../ 路径穿越时必须立即拦截
+            bad_manifest = dict(manifest)
+            bad_manifest["files"] = [{"path": "../outside_secret.txt", "sha256": "0" * 64}]
+            (bdir / "manifest.json").write_text(json.dumps(bad_manifest), encoding="utf-8")
+            rc_bad = repro.replay_bundle(bdir, rebuild=False, enable_wave=False, sandbox_cfg=sb_cfg)
+            self.assertNotEqual(rc_bad, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

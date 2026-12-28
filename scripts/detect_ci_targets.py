@@ -45,7 +45,7 @@ SMOKE_TRIGGER_FILES = {
 
 def is_smoke_trigger_path(rel_path: str) -> bool:
     """判断单个仓库相对路径是否属于需要触发平台公共冒烟（PicoRV32）的范围。"""
-    norm = rel_path.replace("\\", "/").lstrip("./")
+    norm = re.sub(r"^(?:\./)+", "", rel_path.replace("\\", "/"))
     if norm in SMOKE_TRIGGER_FILES:
         return True
     return any(norm.startswith(prefix) for prefix in SMOKE_TRIGGER_PREFIXES)
@@ -201,7 +201,7 @@ def detect_ci_targets(
 
             found: set[str] = set()
             for line in diff_files:
-                norm = line.replace("\\", "/").lstrip("./")
+                norm = re.sub(r"^(?:\./)+", "", line.replace("\\", "/"))
                 m1 = re.match(r"^cores/([a-z0-9][a-z0-9_]*)/", norm)
                 if m1 and m1.group(1) != "common":
                     found.add(m1.group(1))

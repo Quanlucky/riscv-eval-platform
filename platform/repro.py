@@ -1161,21 +1161,48 @@ def create_repro_bundle(
     return bundle_dir, tar_path, manifest
 
 
-def replay_bundle(bundle_path: Path, rebuild: bool, enable_wave: bool) -> int:
+def _check_safe_bundle_subpath(work_dir: Path, rel_str: str) -> Path | None:
+    """校验复现包内相对路径严格位于 work_dir 内且任意路径分量均不为符号链接。"""
+    if not isinstance(rel_str, str) or not rel_str.strip():
+        return None
+    if rel_str.startswith(("/", "\\")) or ".." in Path(rel_str).parts:
+        return None
+    cur = work_dir
+    for part in Path(rel_str).parts:
+        cur = cur / part
+        if os.path.islink(cur):
+            return None
+    return _resolve_within_dir(work_dir, rel_str)
+
+
+def replay_bundle(
+    bundle_path: Path,
+    rebuild: bool,
+    enable_wave: bool,
+    *,
+    sandbox_cfg: SandboxConfig | None = None,
+    timeout_s: float = 180.0,
+) -> int:
     if not bundle_path.exists():
         print(f"[ERROR] 复现包不存在: {bundle_path}", file=sys.stderr)
         return 1
-    if os.name == "nt":
-        print("[ERROR] --replay 需要在 WSL/Linux 环境中运行仿真器。", file=sys.stderr)
+    use_docker_sandbox = sandbox_cfg is not None and sandbox_cfg.mode == "docker"
+    if os.name == "nt" and not use_docker_sandbox:
+        print("[ERROR] --replay 需要在 WSL/Linux 环境中运行仿真器（或传入 --sandbox docker）。", file=sys.stderr)
         return 1
 
     tmp_extract: Path | None = None
     if bundle_path.is_file() and (
         bundle_path.name.endswith(".tar.gz") or bundle_path.name.endswith(".tgz")
     ):
-        tmp_extract = Path(tempfile.mkdtemp(prefix="repro_replay_"))
+        tmp_parent = (
+            sandbox_temp_base_dir(resolve_effective_docker_bin(sandbox_cfg.docker_bin), REPO_ROOT)
+            if use_docker_sandbox and sandbox_cfg is not None
+            else None
+        )
+        tmp_extract = Path(tempfile.mkdtemp(prefix="repro_replay_", dir=tmp_parent))
         try:
-            safe_extract_snapshot(bundle_path, tmp_extract)
+            safe_extract_snapshot(bundle_path, tmp_extract, allow_symlinks=False)
         except Exception as exc:  # noqa: BLE001
             shutil.rmtree(tmp_extract, ignore_errors=True)
             print(f"[ERROR] 复现包安全解压校验未通过: {exc}", file=sys.stderr)
@@ -1186,12 +1213,11 @@ def replay_bundle(bundle_path: Path, rebuild: bool, enable_wave: bool) -> int:
         work_dir = bundle_path.resolve()
 
     work_dir = work_dir.resolve()
-    manifest_path = work_dir / "manifest.json"
-    repro_sh = work_dir / "repro.sh"
-    if not manifest_path.exists():
+    manifest_path = _check_safe_bundle_subpath(work_dir, "manifest.json")
+    if manifest_path is None or not manifest_path.is_file():
         if tmp_extract:
             shutil.rmtree(tmp_extract, ignore_errors=True)
-        print(f"[ERROR] 无效的复现包目录（缺少 manifest.json）: {work_dir}", file=sys.stderr)
+        print(f"[ERROR] 无效的复现包目录（缺少合法 manifest.json）: {work_dir}", file=sys.stderr)
         return 1
 
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -1205,48 +1231,239 @@ def replay_bundle(bundle_path: Path, rebuild: bool, enable_wave: bool) -> int:
         if tmp_extract:
             shutil.rmtree(tmp_extract, ignore_errors=True)
         return 0
-    if not repro_sh.exists():
+
+    core_name = str(manifest.get("core") or "").strip()
+    test_name = str(manifest.get("test_name") or "").strip()
+    if not re.fullmatch(r"[a-z0-9][a-z0-9_]*", core_name):
         if tmp_extract:
             shutil.rmtree(tmp_extract, ignore_errors=True)
-        print(f"[ERROR] 无效的复现包目录（缺少 repro.sh）: {work_dir}", file=sys.stderr)
+        print(f"[ERROR] 安全红线：manifest.core 非法: {core_name!r}", file=sys.stderr)
         return 1
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+", test_name) or ".." in test_name:
+        if tmp_extract:
+            shutil.rmtree(tmp_extract, ignore_errors=True)
+        print(f"[ERROR] 安全红线：manifest.test_name 非法: {test_name!r}", file=sys.stderr)
+        return 1
+
+    test_yaml_path = _check_safe_bundle_subpath(work_dir, "configs/test.yaml")
+    if test_yaml_path is None or not test_yaml_path.is_file():
+        if tmp_extract:
+            shutil.rmtree(tmp_extract, ignore_errors=True)
+        print(f"[ERROR] 无效的复现包目录（缺少合法 configs/test.yaml）: {work_dir}", file=sys.stderr)
+        return 1
+
     print(
-        f"[INFO] 正在重放复现包: {manifest['bundle_name']} "
-        f"(core={manifest['core']}, test={manifest['test_name']}, "
-        f"recorded={manifest['repro_status']})"
+        f"[INFO] 正在重放复现包: {manifest.get('bundle_name', work_dir.name)} "
+        f"(core={core_name}, test={test_name}, "
+        f"recorded={manifest.get('repro_status')})"
     )
 
-    # 先校验打包文件的 SHA-256 完整性
+    # 先对 manifest.files 执行越界/符号链接安全校验与 SHA-256 完整性校验
     corrupted = []
     for entry in manifest.get("files", []):
-        fp = work_dir / entry["path"]
-        if not fp.exists() or sha256_file(fp) != entry["sha256"]:
-            corrupted.append(entry["path"])
+        if not isinstance(entry, dict) or not isinstance(entry.get("path"), str):
+            if tmp_extract:
+                shutil.rmtree(tmp_extract, ignore_errors=True)
+            print("[ERROR] 安全红线：manifest.files 条目格式非法", file=sys.stderr)
+            return 1
+        rel_entry = entry["path"]
+        fp = _check_safe_bundle_subpath(work_dir, rel_entry)
+        if fp is None:
+            if tmp_extract:
+                shutil.rmtree(tmp_extract, ignore_errors=True)
+            print(
+                f"[ERROR] 安全红线：manifest.files 包含越界或符号链接路径: {rel_entry!r}",
+                file=sys.stderr,
+            )
+            return 1
+        if not fp.is_file() or sha256_file(fp) != entry.get("sha256"):
+            corrupted.append(rel_entry)
     if corrupted:
         print(f"[WARN] 以下文件校验和不匹配: {', '.join(corrupted)}", file=sys.stderr)
     else:
         print(f"[ OK ] SHA-256 完整性校验通过（{len(manifest.get('files', []))} 个文件）")
 
-    cmd = ["bash", str(repro_sh)]
-    if rebuild:
-        cmd.append("--rebuild")
-    if not enable_wave:
-        cmd.append("--no-wave")
-
-    sys.stdout.flush()
-    proc = subprocess.run(cmd, cwd=str(work_dir))
-    # 核对重放产生的串口日志 / 内存结果区状态
-    core_cfg = load_core_config(manifest["core"])
-    replay_run_dir = (
-        work_dir / "replay_run" / manifest["test_name"] / "run"
-        if rebuild
-        else (work_dir / "replay_run")
-    )
-    replay_log = replay_run_dir / core_cfg.log_file
-    test_doc = yaml.safe_load((work_dir / "configs" / "test.yaml").read_text(encoding="utf-8"))
+    core_cfg = load_core_config(core_name)
+    test_doc = yaml.safe_load(test_yaml_path.read_text(encoding="utf-8")) or {}
     chk_cfg = test_doc.get("check") or {}
     has_dump = chk_cfg.get("mode") in ("memory_compare", "signature")
     dump_file = str(chk_cfg.get("dump_file") or "mem_dump.bin")
+    if has_dump and (not re.fullmatch(r"[A-Za-z0-9_.-]+", dump_file) or ".." in dump_file):
+        if tmp_extract:
+            shutil.rmtree(tmp_extract, ignore_errors=True)
+        print(f"[ERROR] 安全红线：configs/test.yaml dump_file 非法: {dump_file!r}", file=sys.stderr)
+        return 1
+
+    if use_docker_sandbox:
+        # 沙箱重放模式：严禁在宿主机运行复现包内任意 repro.sh，统一由受控 run_test_in_docker_sandbox 隔离执行
+        assert sandbox_cfg is not None
+        try:
+            safe_core_env = validate_core_env(core_cfg.env)
+        except ValueError as exc:
+            if tmp_extract:
+                shutil.rmtree(tmp_extract, ignore_errors=True)
+            print(f"[ERROR] {exc}", file=sys.stderr)
+            return 1
+
+        bench_root = (REPO_ROOT / "bench").resolve()
+        repo_test_dir: Path | None = None
+        rel_dir_raw = str(manifest.get("rel_dir") or "").strip()
+        if rel_dir_raw:
+            cand_td = _resolve_within_dir(REPO_ROOT, rel_dir_raw)
+            if cand_td is not None and cand_td.is_dir() and cand_td.is_relative_to(bench_root):
+                repo_test_dir = cand_td
+        if repo_test_dir is None:
+            mapped_pub = find_test_yaml_map(bench_root).get(test_name)
+            if mapped_pub is not None:
+                repo_test_dir = mapped_pub[0].parent.resolve()
+        if repo_test_dir is None:
+            if tmp_extract:
+                shutil.rmtree(tmp_extract, ignore_errors=True)
+            print(
+                f"[ERROR] Docker 沙箱重放未在受控 bench/ 目录找到公开测试源码 '{test_name}'，"
+                "拒绝在宿主机执行复现包内未受信任 repro.sh",
+                file=sys.stderr,
+            )
+            return 1
+
+        mem_timing = manifest.get("memory_timing") or {}
+        mem_cfg = test_doc.get("memory") or {}
+        eff_latency = int(mem_timing.get("mem_latency", max(0, int(mem_cfg.get("read_latency_cycles", 1)) - 1)))
+        eff_stall_seed = int(mem_timing.get("mem_stall_seed", int(mem_cfg.get("stall_seed", 0))))
+        eff_stall_max = (
+            int(mem_timing["mem_stall_max"])
+            if mem_timing.get("mem_stall_max") is not None
+            else (int(mem_cfg["stall_max_cycles"]) if "stall_max_cycles" in mem_cfg else None)
+        )
+        wait_scale = 1.0 + eff_latency + (
+            (eff_stall_max if eff_stall_max is not None else 3) * 0.75 if eff_stall_seed > 0 else 0.0
+        )
+        base_max_cycles = int((test_doc.get("run") or {}).get("max_cycles", 2000000))
+        max_cycles = max(1, int(round(base_max_cycles * core_cfg.cycle_scale * wait_scale)))
+
+        replay_out_root = (work_dir / "replay_run").resolve()
+        replay_out_root.mkdir(parents=True, exist_ok=True)
+        replay_run_dir = replay_out_root / test_name / "run"
+
+        exec_env: dict[str, str] = {}
+        for ek, ev in safe_core_env.items():
+            exec_env[ek] = ev
+        exec_env["CORE_NAME"] = core_cfg.name
+        exec_env["CORE_LOG_FILE"] = core_cfg.log_file
+        exec_env["WAVE"] = "1" if enable_wave else "0"
+        if core_cfg.name == "ibex" or core_cfg.name.startswith("ibex_"):
+            exec_env["IBEX_TRACE"] = "1" if enable_wave else "0"
+        if (test_doc.get("isa") or {}).get("march"):
+            exec_env["ARCH"] = resolve_effective_march(test_doc["isa"]["march"], core_cfg)
+        if (test_doc.get("build") or {}).get("opt"):
+            exec_env["OPT"] = str(test_doc["build"]["opt"])
+        extra_list = [str(x) for x in ((test_doc.get("build") or {}).get("extra_cflags") or [])]
+        has_csr_instret = (
+            ("Zicsr" in core_cfg.isa_extensions or "Zicntr" in core_cfg.isa_extensions)
+            and core_cfg.instret_source != "none"
+        )
+        if not has_csr_instret and "-DBENCH_NO_CSR" not in extra_list:
+            extra_list.append("-DBENCH_NO_CSR")
+        elif has_csr_instret and core_cfg.instret_source == "minstret" and "-DBENCH_CSR_MINSTRET" not in extra_list:
+            extra_list.append("-DBENCH_CSR_MINSTRET")
+        if extra_list:
+            exec_env["EXTRA_CFLAGS"] = " ".join(extra_list)
+        defines = (test_doc.get("build") or {}).get("defines") or {}
+        if "ITERATIONS" in defines:
+            exec_env["CM_ITERS"] = str(defines["ITERATIONS"])
+        if "GLOBAL_SCALE_FACTOR" in defines:
+            exec_env["EMBENCH_GSF"] = str(defines["GLOBAL_SCALE_FACTOR"])
+        if eff_latency > 0:
+            exec_env["MEM_LATENCY"] = str(eff_latency)
+        if eff_stall_seed > 0:
+            exec_env["MEM_STALL_SEED"] = str(eff_stall_seed)
+        if eff_stall_max is not None:
+            exec_env["MEM_STALL_MAX"] = str(eff_stall_max)
+
+        inputs_cfg = test_doc.get("inputs") or []
+        if inputs_cfg:
+            load_items: list[str] = []
+            for idx, item in enumerate(inputs_cfg):
+                inp_file = str(item.get("file") or "")
+                fmt = str(item.get("format", "binary")).lower()
+                stem = Path(inp_file).stem
+                bundled_cand = _check_safe_bundle_subpath(
+                    work_dir,
+                    f"artifacts/inputs/{idx}_{stem}.bin" if fmt == "hex" else f"artifacts/inputs/{idx}_{Path(inp_file).name}",
+                )
+                if bundled_cand is not None and bundled_cand.is_file():
+                    eff_inp = bundled_cand
+                else:
+                    eff_inp = _resolve_within_dir(repo_test_dir, inp_file)
+                if eff_inp is not None and eff_inp.is_file():
+                    load_items.append(f"{eff_inp}@0x{int(item['addr']):08x}")
+            if load_items:
+                exec_env["LOAD_DATA"] = ";".join(load_items)
+        if has_dump:
+            replay_dump_target = replay_run_dir / dump_file
+            exec_env["DUMP_MEM"] = f"0x{int(chk_cfg['dump_addr']):08x}:{int(chk_cfg['dump_length'])}:{replay_dump_target}"
+
+        print(
+            f"[INFO] 正在通过 Docker 断网只读沙箱重放（已禁用宿主机 repro.sh）: "
+            f"core={core_cfg.name}, test={test_name}, rebuild={rebuild}"
+        )
+        sys.stdout.flush()
+        sres = run_test_in_docker_sandbox(
+            cfg=sandbox_cfg,
+            repo_root=REPO_ROOT,
+            run_script=core_cfg.run_script,
+            test_dir=repo_test_dir,
+            test_name=test_name,
+            scaled_cycles=max_cycles,
+            work_out_root=replay_out_root,
+            core_name=core_cfg.name,
+            core_env=core_cfg.env,
+            exec_env=exec_env,
+            timeout_s=timeout_s,
+        )
+        if sres.stdout:
+            print(sres.stdout, end="" if sres.stdout.endswith("\n") else "\n")
+        if sres.stderr:
+            print(sres.stderr, file=sys.stderr, end="" if sres.stderr.endswith("\n") else "\n")
+        if sres.timed_out:
+            print(f"[ERROR] Docker 沙箱重放超时 (> {timeout_s:.1f}s)", file=sys.stderr)
+        elif sres.violation_kind:
+            print(f"[ERROR] Docker 沙箱重放触发隔离违例: {sres.violation_reason or sres.violation_kind}", file=sys.stderr)
+        proc_rc = sres.returncode
+    else:
+        repro_sh = _check_safe_bundle_subpath(work_dir, "repro.sh")
+        if repro_sh is None or not repro_sh.is_file():
+            if tmp_extract:
+                shutil.rmtree(tmp_extract, ignore_errors=True)
+            print(f"[ERROR] 无效的复现包目录（缺少合法 repro.sh）: {work_dir}", file=sys.stderr)
+            return 1
+        print(
+            "[WARN] 当前以宿主机直跑模式执行复现包内 repro.sh（--sandbox none，"
+            "仅建议用于受信任复现包；第三方来源包请务必追加 --sandbox docker）。"
+        )
+        cmd = ["bash", str(repro_sh)]
+        if rebuild:
+            cmd.append("--rebuild")
+        if not enable_wave:
+            cmd.append("--no-wave")
+
+        sys.stdout.flush()
+        try:
+            proc = subprocess.run(cmd, cwd=str(work_dir), timeout=timeout_s)
+            proc_rc = proc.returncode
+        except subprocess.TimeoutExpired:
+            print(f"[ERROR] 复现包重放超时 (> {timeout_s:.1f}s)", file=sys.stderr)
+            if tmp_extract:
+                print(f"[INFO] 临时解压重放目录保留于: {tmp_extract}（含 replay_run/ 日志与波形）")
+            return 124
+        replay_run_dir = (
+            work_dir / "replay_run" / test_name / "run"
+            if rebuild
+            else (work_dir / "replay_run")
+        )
+
+    # 核对重放产生的串口日志 / 内存结果区状态
+    replay_log = replay_run_dir / core_cfg.log_file
     replay_dump = (replay_run_dir / dump_file) if has_dump else None
     ref_dir = work_dir / "configs"
     if has_dump:
@@ -1268,7 +1485,7 @@ def replay_bundle(bundle_path: Path, rebuild: bool, enable_wave: bool) -> int:
 
     if tmp_extract:
         print(f"[INFO] 临时解压重放目录保留于: {tmp_extract}（含 replay_run/ 日志与波形）")
-    return proc.returncode
+    return proc_rc
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1347,7 +1564,7 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as exc:
         print(f"[ERROR] Docker 沙箱参数非法: {exc}", file=sys.stderr)
         return 1
-    if sandbox_cfg.mode == "docker" and not args.no_rerun and not args.list and args.replay is None:
+    if sandbox_cfg.mode == "docker" and not args.no_rerun and not args.list:
         sb_ok, sb_info = verify_sandbox_ready(sandbox_cfg)
         if not sb_ok:
             print(f"[ERROR] Docker 沙箱不可用: {sb_info}", file=sys.stderr)
@@ -1360,7 +1577,13 @@ def main(argv: list[str] | None = None) -> int:
         print("[INFO] repro 当前以本机直跑模式重跑（--sandbox none，仅建议用于已审计受信任核；第三方核请启用 --sandbox docker）。")
 
     if args.replay is not None:
-        return replay_bundle(args.replay, rebuild=args.rebuild, enable_wave=args.wave)
+        return replay_bundle(
+            args.replay,
+            rebuild=args.rebuild,
+            enable_wave=args.wave,
+            sandbox_cfg=sandbox_cfg,
+            timeout_s=args.timeout,
+        )
 
     if args.test and not args.core:
         print("[ERROR] 指定 --test 时必须同时指定 --core", file=sys.stderr)

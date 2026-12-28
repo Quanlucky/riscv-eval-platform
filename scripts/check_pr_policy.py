@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import argparse
+import math
 import os
 import re
 import subprocess
@@ -28,6 +29,8 @@ from typing import Any
 import yaml
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+BUILTIN_LEGACY_CORES = frozenset({"picorv32"})
+MAX_CYCLE_SCALE = 64.0
 
 FORBIDDEN_ENV_NAMES = {
     "BASH_ENV",
@@ -231,6 +234,38 @@ def _validate_sim_main_cpp(fp: Path, repo_root: Path) -> list[str]:
     return errs
 
 
+def _find_non_finite_floats(obj: Any, prefix: str = "") -> list[str]:
+    bad: list[str] = []
+    if isinstance(obj, float):
+        if not math.isfinite(obj):
+            bad.append(f"{prefix or '<root>'}: 禁止非有限浮点数 ({obj!r})")
+    elif isinstance(obj, dict):
+        for k, v in obj.items():
+            sub = f"{prefix}/{k}" if prefix else str(k)
+            bad.extend(_find_non_finite_floats(v, sub))
+    elif isinstance(obj, list):
+        for idx, v in enumerate(obj):
+            sub = f"{prefix}[{idx}]"
+            bad.extend(_find_non_finite_floats(v, sub))
+    return bad
+
+
+def _load_codeowners_maintainers(repo_root: Path) -> set[str]:
+    """解析 .github/CODEOWNERS 中声明的仓库维护者账号（小写，去 @ 前缀）。"""
+    co_path = repo_root / ".github" / "CODEOWNERS"
+    if not co_path.is_file():
+        return set()
+    owners: set[str] = set()
+    for raw in co_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+        for tok in line.split()[1:]:
+            if tok.startswith("@") and "/" not in tok:
+                owners.add(tok[1:].strip().lower())
+    return owners
+
+
 def check_core_directory(
     repo_root: Path,
     core_name: str,
@@ -248,6 +283,19 @@ def check_core_directory(
         doc: dict[str, Any] = yaml.safe_load(yaml_path.read_text(encoding="utf-8")) or {}
     except Exception as exc:  # noqa: BLE001
         return [f"cores/{core_name}/core.yaml: YAML 解析失败 ({exc})"]
+
+    for nf in _find_non_finite_floats(doc):
+        errors.append(f"cores/{core_name}/core.yaml: {nf}")
+
+    # 非内置基线核无论处于 PR、main push 还是本地无参巡检阶段，永久强制受控声明式 AXI4 TCB
+    enforce_strict_tcb = (core_name not in BUILTIN_LEGACY_CORES) or is_new_pr_core
+
+    # 0. 强绑定 core.yaml name 与所属核目录名一致（防冒充基线核/其他核身份）
+    doc_name = doc.get("name")
+    if doc_name != core_name:
+        errors.append(
+            f"cores/{core_name}/core.yaml: name='{doc_name}' 必须与目录名 '{core_name}' 严格一致（禁止冒充其他处理器核）"
+        )
 
     # 1. source 安全边界检查（双重防御 $GITHUB_ENV 注入与路径穿越）
     src = doc.get("source") or {}
@@ -272,9 +320,9 @@ def check_core_directory(
         if resolved == repo_root.resolve() or repo_root.resolve() in resolved.parents:
             errors.append(f"cores/{core_name}/core.yaml: default_local_dir 严禁解析到主仓库目录内部 ({resolved})")
 
-    if is_new_pr_core and not allow_ppa and doc.get("ppa"):
+    if enforce_strict_tcb and not allow_ppa and doc.get("ppa"):
         errors.append(
-            f"cores/{core_name}/core.yaml: 参赛 PR 禁止自填未经平台实测认证的物理 ppa 数据（请移除 ppa 字段）"
+            f"cores/{core_name}/core.yaml: 参赛核禁止自填未经平台实测认证的物理 ppa 数据（请移除 ppa 字段）"
         )
 
     cycles_src = (doc.get("metrics_support") or {}).get("cycles_source", "mmio_timer")
@@ -349,16 +397,16 @@ def check_core_directory(
         uses_shared_base = flist_path.is_file()
         if flist_path.is_file():
             errors.extend(_validate_rtl_filelist(flist_path, repo_root, core_name))
-        elif is_new_pr_core:
+        elif enforce_strict_tcb:
             errors.append(
-                f"cores/{core_name}/adapter/: 新参评核 PR 必须采用纯声明式 adapter/rtl_files.f 接入平台统一构建入口"
+                f"cores/{core_name}/adapter/: 参评核必须采用纯声明式 adapter/rtl_files.f 接入平台统一构建入口"
             )
 
         for fp in sorted(adapter_dir.rglob("*")):
             if os.path.islink(fp) or not fp.is_file():
                 continue
             rel_fp = fp.relative_to(repo_root).as_posix()
-            if is_new_pr_core and (
+            if enforce_strict_tcb and (
                 fp.suffix.lower() in FORBIDDEN_PR_ADAPTER_EXTS or fp.name in FORBIDDEN_PR_ADAPTER_NAMES
             ):
                 errors.append(
@@ -403,11 +451,11 @@ def check_core_directory(
             errors.append(
                 f"cores/{core_name}/adapter/: 未检测到接入平台共享仿真底座 (adapter/rtl_files.f 或 axi4_soc_base.hpp)"
             )
-    elif is_new_pr_core:
+    elif enforce_strict_tcb:
         errors.append(f"cores/{core_name}/adapter/: 缺少 adapter/ 目录与纯声明式 rtl_files.f")
 
     run_script_rel = str((doc.get("sim") or {}).get("run_script", "")).strip()
-    uses_platform_axi4_runner = (run_script_rel == "flow/run_axi4_core.sh") or is_new_pr_core
+    uses_platform_axi4_runner = (run_script_rel == "flow/run_axi4_core.sh") or enforce_strict_tcb
 
     # 2.5 声明式 AXI4 参评核目录白名单（强制统一使用受保护 cores/common/sw/，严禁提交自定义 sw/ 或非硬件源码）
     if uses_platform_axi4_runner:
@@ -450,8 +498,30 @@ def check_core_directory(
                         f"{fp.relative_to(repo_root).as_posix()}: 检测到对硬件计时器读数的疑似位移/除法缩放篡改"
                     )
 
-    # 4. sim.log_file / sim.timeout_regex / sim.run_script 入口受控性与编译公平性检查
+    # 4. sim.backend / sim.cycle_scale / sim.rtl_filelist / sim.log_file / sim.timeout_regex / sim.run_script 受控性与公平性检查
     sim_cfg = doc.get("sim") or {}
+    backend_cfg = str(sim_cfg.get("backend", "")).strip()
+    if enforce_strict_tcb and backend_cfg != "verilator":
+        errors.append(
+            f"cores/{core_name}/core.yaml: 参赛核必须使用 sim.backend='verilator'（当前为 '{backend_cfg}'）"
+        )
+
+    raw_cscale = sim_cfg.get("cycle_scale", 1)
+    if isinstance(raw_cscale, bool) or not isinstance(raw_cscale, (int, float)) or not math.isfinite(float(raw_cscale)):
+        errors.append(f"cores/{core_name}/core.yaml: sim.cycle_scale 非法 ({raw_cscale!r})")
+    elif float(raw_cscale) < 1.0 or float(raw_cscale) > MAX_CYCLE_SCALE:
+        errors.append(
+            f"cores/{core_name}/core.yaml: sim.cycle_scale={raw_cscale} 超出允许范围 [1, {int(MAX_CYCLE_SCALE)}]"
+        )
+
+    if uses_platform_axi4_runner:
+        expected_flist = f"cores/{core_name}/adapter/rtl_files.f"
+        raw_flist = sim_cfg.get("rtl_filelist")
+        if raw_flist is not None and str(raw_flist).strip() != expected_flist:
+            errors.append(
+                f"cores/{core_name}/core.yaml: sim.rtl_filelist 必须为 '{expected_flist}'（当前为 '{raw_flist}'）"
+            )
+
     log_file_cfg = str(sim_cfg.get("log_file", "")).strip()
     if not log_file_cfg or not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", log_file_cfg) or ".." in log_file_cfg:
         errors.append(
@@ -473,9 +543,9 @@ def check_core_directory(
             )
 
     if run_script_rel:
-        if is_new_pr_core and run_script_rel != "flow/run_axi4_core.sh":
+        if enforce_strict_tcb and run_script_rel != "flow/run_axi4_core.sh":
             errors.append(
-                f"cores/{core_name}/core.yaml: 参赛核 PR 必须使用平台受控入口 sim.run_script='flow/run_axi4_core.sh'（当前为 '{run_script_rel}'）"
+                f"cores/{core_name}/core.yaml: 参赛核必须使用平台受控入口 sim.run_script='flow/run_axi4_core.sh'（当前为 '{run_script_rel}'）"
             )
         if run_script_rel != "flow/run_axi4_core.sh" and not re.match(r"^flow/run_[a-z0-9][a-z0-9_]*\.sh$", run_script_rel):
             errors.append(
@@ -512,23 +582,56 @@ def check_core_directory(
     return errors
 
 
-def check_pr_changed_paths(changed_files: list[str], maintainer_mode: bool = False) -> tuple[list[str], list[str]]:
+def check_pr_changed_paths(
+    changed_files: list[str],
+    maintainer_mode: bool = False,
+    *,
+    repo_root: Path | None = None,
+    pr_author: str = "",
+    event_name: str = "",
+) -> tuple[list[str], list[str]]:
     """返回 (violations, detected_pr_cores)。"""
-    norm_files = [f.replace("\\", "/").lstrip("./") for f in changed_files if f.strip()]
+    norm_files = [re.sub(r"^(?:\./)+", "", f.replace("\\", "/")) for f in changed_files if f.strip()]
+    norm_set = set(norm_files)
     pr_cores: set[str] = set()
+    early_violations: list[str] = []
+
     for f in norm_files:
-        m1 = re.match(r"^cores/([a-z0-9][a-z0-9_]*)/", f)
-        if m1 and m1.group(1) not in ("common", "picorv32"):
-            pr_cores.add(m1.group(1))
+        m_any = re.match(r"^cores/([^/]+)/", f)
+        if m_any:
+            subdir = m_any.group(1)
+            if subdir != "common":
+                if not re.fullmatch(r"[a-z0-9][a-z0-9_]*", subdir):
+                    early_violations.append(
+                        f"非法的处理器核目录名 'cores/{subdir}/'（仅允许小写字母、数字与下划线）: {f}"
+                    )
+                elif subdir not in BUILTIN_LEGACY_CORES:
+                    pr_cores.add(subdir)
+                    if repo_root is not None:
+                        cy_rel = f"cores/{subdir}/core.yaml"
+                        if not (repo_root / cy_rel).is_file() and cy_rel not in norm_set:
+                            early_violations.append(f"cores/{subdir}/ 缺少必需的 core.yaml: {f}")
         m2 = re.match(r"^flow/run_([a-z0-9][a-z0-9_]*)\.sh$", f)
         if m2 and m2.group(1) not in ("picorv32", "axi4_core"):
             pr_cores.add(m2.group(1))
 
-    if maintainer_mode or not pr_cores:
-        return [], sorted(pr_cores)
+    if maintainer_mode:
+        return early_violations, sorted(pr_cores)
+
+    if not pr_cores:
+        violations = list(early_violations)
+        is_pr_context = (event_name == "pull_request") or bool(pr_author.strip())
+        if norm_files and is_pr_context:
+            maintainers = _load_codeowners_maintainers(repo_root or REPO_ROOT)
+            author_norm = pr_author.strip().lower()
+            if not (author_norm and author_norm in maintainers):
+                for f in norm_files:
+                    if f.startswith(PROTECTED_PREFIXES) or f.startswith("flow/"):
+                        violations.append(f"外部 PR 未经维护者授权严禁修改受保护平台文件: {f}")
+        return violations, []
 
     # 当 PR 涉及参赛新核提交时，强制锁定只允许修改所属新核目录与 THIRD_PARTY_NOTICES.md（禁止提交自定义 flow/run_<core>.sh）
-    violations: list[str] = []
+    violations = list(early_violations)
     allowed_exact = {"THIRD_PARTY_NOTICES.md"}
     allowed_prefixes = tuple(f"cores/{c}/" for c in pr_cores)
     for f in norm_files:
@@ -550,11 +653,19 @@ def run_policy_check(
     changed_files: list[str] | None = None,
     maintainer_mode: bool = False,
     allow_ppa: bool = False,
+    pr_author: str = "",
+    event_name: str = "",
 ) -> list[str]:
     errors: list[str] = []
     pr_cores: list[str] = []
     if changed_files is not None:
-        path_errs, pr_cores = check_pr_changed_paths(changed_files, maintainer_mode=maintainer_mode)
+        path_errs, pr_cores = check_pr_changed_paths(
+            changed_files,
+            maintainer_mode=maintainer_mode,
+            repo_root=repo_root,
+            pr_author=pr_author,
+            event_name=event_name,
+        )
         errors.extend(path_errs)
 
     if target_cores:
@@ -572,7 +683,7 @@ def run_policy_check(
             check_core_directory(
                 repo_root,
                 c,
-                allow_ppa=(allow_ppa or c == "picorv32"),
+                allow_ppa=(allow_ppa or c in BUILTIN_LEGACY_CORES),
                 is_new_pr_core=(c in pr_cores),
             )
         )
@@ -584,6 +695,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--core", action="append", dest="cores", help="仅检查指定处理器核（可多次传入；默认检查全部核）")
     ap.add_argument("--base-ref", default="", help="Git PR 目标基线分支（如 main），用于提取 PR 变更路径")
     ap.add_argument("--changed-file", action="append", dest="changed_files", help="显式指定变更文件路径（供测试或 CI 使用）")
+    ap.add_argument("--pr-author", default="", help="PR 作者 GitHub 账号名（默认读取环境变量 PR_AUTHOR）")
     ap.add_argument("--maintainer", action="store_true", help="平台维护者跨模块维护模式（放行平台受保护目录变更）")
     ap.add_argument("--allow-ppa", action="store_true", help="允许经平台维护者核实的物理 PPA 字段")
     args = ap.parse_args(argv)
@@ -594,12 +706,16 @@ def main(argv: list[str] | None = None) -> int:
         changed = _git_changed_files(REPO_ROOT, base_ref)
 
     maintainer_mode = args.maintainer or (os.environ.get("PR_MAINTAINER_OVERRIDE") == "1")
+    pr_author = args.pr_author or os.environ.get("PR_AUTHOR", "")
+    event_name = os.environ.get("GITHUB_EVENT_NAME", "")
     errors = run_policy_check(
         REPO_ROOT,
         target_cores=args.cores,
         changed_files=changed,
         maintainer_mode=maintainer_mode,
         allow_ppa=args.allow_ppa,
+        pr_author=pr_author,
+        event_name=event_name,
     )
     if errors:
         print(f"[FAIL] 参赛准入与防作弊策略检查拦截到 {len(errors)} 项违规：", file=sys.stderr)

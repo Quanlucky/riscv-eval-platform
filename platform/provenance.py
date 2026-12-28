@@ -477,48 +477,91 @@ def create_readonly_snapshot(
     }
 
 
-def safe_extract_snapshot(archive_path: Path, dest_dir: Path) -> None:
-    """安全解压只读源码快照，严防路径穿越 (TarSlip)、绝对路径、越界符号链接与特殊设备文件。"""
+def safe_extract_snapshot(
+    archive_path: Path,
+    dest_dir: Path,
+    *,
+    allow_symlinks: bool = True,
+) -> None:
+    """安全解压只读源码快照，严防路径穿越 (TarSlip)、绝对路径、多级/顺序符号链接逃逸与特殊设备文件。"""
     dest_resolved = dest_dir.resolve()
     dest_resolved.mkdir(parents=True, exist_ok=True)
 
-    with tarfile.open(archive_path, mode="r:gz") as tf:
-        members = tf.getmembers()
-        for m in members:
-            name = m.name
-            if not name or name.startswith("/") or name.startswith("\\"):
-                raise ValueError(f"快照含非法绝对路径条目: {name}")
-            norm_parts = Path(name).parts
-            if ".." in norm_parts:
-                raise ValueError(f"快照含路径穿越条目: {name}")
-            if m.isdev() or m.isfifo() or m.islnk():
-                raise ValueError(f"快照含禁止的特殊/硬链接条目: {name}")
+    try:
+        with tarfile.open(archive_path, mode="r:gz") as tf:
+            members = tf.getmembers()
+            for m in members:
+                name = m.name
+                if not name or name.startswith("/") or name.startswith("\\"):
+                    raise ValueError(f"快照含非法绝对路径条目: {name}")
+                norm_parts = Path(name).parts
+                if ".." in norm_parts:
+                    raise ValueError(f"快照含路径穿越条目: {name}")
+                if m.isdev() or m.isfifo() or m.islnk():
+                    raise ValueError(f"快照含禁止的特殊/硬链接条目: {name}")
 
-            target_path = (dest_resolved / name).resolve()
-            if not target_path.is_relative_to(dest_resolved):
-                raise ValueError(f"快照条目越出目标目录: {name}")
+                raw_target = dest_resolved / name
+                target_path = raw_target.resolve()
+                if not target_path.is_relative_to(dest_resolved):
+                    raise ValueError(f"快照条目越出目标目录: {name}")
 
-            if m.isdir():
-                target_path.mkdir(parents=True, exist_ok=True)
-            elif m.issym():
-                link_target = (target_path.parent / m.linkname).resolve()
-                if not link_target.is_relative_to(dest_resolved):
-                    raise ValueError(f"快照符号链接越出目标目录: {name} -> {m.linkname}")
-                target_path.parent.mkdir(parents=True, exist_ok=True)
-                if target_path.exists() or target_path.is_symlink():
-                    target_path.unlink()
-                os.symlink(m.linkname, target_path)
-            elif m.isfile():
-                target_path.parent.mkdir(parents=True, exist_ok=True)
-                src_f = tf.extractfile(m)
-                if src_f is None:
-                    raise ValueError(f"无法读取快照文件条目: {name}")
-                with src_f, target_path.open("wb") as out_f:
-                    shutil.copyfileobj(src_f, out_f)
-                if os.name != "nt":
-                    os.chmod(target_path, 0o755 if (m.mode & 0o111) else 0o644)
-            else:
-                raise ValueError(f"快照含未知类型条目: {name}")
+                if m.isdir():
+                    if os.path.islink(raw_target):
+                        raise ValueError(f"快照目录条目企图覆盖符号链接: {name}")
+                    target_path.mkdir(parents=True, exist_ok=True)
+                elif m.issym():
+                    if not allow_symlinks:
+                        raise ValueError(f"快照禁止包含符号链接条目: {name} -> {m.linkname}")
+                    if not m.linkname or m.linkname.startswith(("/", "\\")) or Path(m.linkname).is_absolute():
+                        raise ValueError(f"快照符号链接禁止使用绝对路径目标: {name} -> {m.linkname}")
+                    link_target = (raw_target.parent.resolve() / m.linkname).resolve()
+                    if not link_target.is_relative_to(dest_resolved):
+                        raise ValueError(f"快照符号链接越出目标目录: {name} -> {m.linkname}")
+                    raw_target.parent.mkdir(parents=True, exist_ok=True)
+                    if os.path.islink(raw_target) or raw_target.exists():
+                        raw_target.unlink()
+                    os.symlink(m.linkname, raw_target)
+                elif m.isfile():
+                    if os.path.islink(raw_target):
+                        raise ValueError(f"快照文件条目企图通过符号链接写入: {name}")
+                    # 校验所有已存在父目录分量均不含逃逸软链
+                    cur = dest_resolved
+                    for part in Path(name).parts[:-1]:
+                        cur = cur / part
+                        if os.path.islink(cur):
+                            if not allow_symlinks or not cur.resolve().is_relative_to(dest_resolved):
+                                raise ValueError(f"快照文件路径经过非法符号链接目录: {name}")
+                    raw_target.parent.mkdir(parents=True, exist_ok=True)
+                    src_f = tf.extractfile(m)
+                    if src_f is None:
+                        raise ValueError(f"无法读取快照文件条目: {name}")
+                    with src_f, raw_target.open("wb") as out_f:
+                        shutil.copyfileobj(src_f, out_f)
+                    if os.name != "nt":
+                        os.chmod(raw_target, 0o755 if (m.mode & 0o111) else 0o644)
+                else:
+                    raise ValueError(f"快照含未知类型条目: {name}")
+
+        # 终态实盘复核：按落盘后的真实文件系统解析全部符号链接链，彻底封堵双软链词法折叠顺序逃逸
+        for cur_root, dirnames, filenames in os.walk(dest_resolved, topdown=True, followlinks=False):
+            cur_p = Path(cur_root)
+            for entry_name in list(dirnames) + list(filenames):
+                ep = cur_p / entry_name
+                if os.path.islink(ep):
+                    raw_link = os.readlink(ep)
+                    rel_disp = ep.relative_to(dest_resolved).as_posix()
+                    if not allow_symlinks:
+                        raise ValueError(f"快照终态复核检测到禁止的符号链接: {rel_disp} -> {raw_link}")
+                    if raw_link.startswith(("/", "\\")) or Path(raw_link).is_absolute():
+                        raise ValueError(f"快照终态复核检测到绝对路径符号链接: {rel_disp} -> {raw_link}")
+                    resolved_ep = ep.resolve()
+                    if not resolved_ep.is_relative_to(dest_resolved):
+                        raise ValueError(
+                            f"快照终态复核检测到多级符号链接逃逸目标目录: {rel_disp} -> {raw_link}"
+                        )
+    except Exception:
+        shutil.rmtree(dest_resolved, ignore_errors=True)
+        raise
 
 
 def generate_provenance(
