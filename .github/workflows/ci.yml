@@ -150,7 +150,7 @@ jobs:
           git -c core.symlinks=false init "$PICORV32_DIR"
           git -C "$PICORV32_DIR" config core.symlinks false
           git -C "$PICORV32_DIR" remote add origin https://github.com/YosysHQ/picorv32.git
-          timeout 180 git -C "$PICORV32_DIR" -c core.symlinks=false -c protocol.allow=https -c filter.lfs.smudge= -c filter.lfs.required=false fetch --depth 1 origin "$PICORV32_COMMIT"
+          timeout 180 git -C "$PICORV32_DIR" -c core.symlinks=false -c protocol.allow=never -c protocol.https.allow=always -c filter.lfs.smudge= -c filter.lfs.required=false fetch --depth 1 origin "$PICORV32_COMMIT"
           git -C "$PICORV32_DIR" -c core.symlinks=false -c filter.lfs.smudge= -c filter.lfs.required=false checkout FETCH_HEAD
           git -C "$PICORV32_DIR" rev-parse HEAD
 
@@ -496,7 +496,7 @@ jobs:
           git -c core.symlinks=false init "$PICORV32_DIR"
           git -C "$PICORV32_DIR" config core.symlinks false
           git -C "$PICORV32_DIR" remote add origin https://github.com/YosysHQ/picorv32.git
-          timeout 180 git -C "$PICORV32_DIR" -c core.symlinks=false -c protocol.allow=https -c filter.lfs.smudge= -c filter.lfs.required=false fetch --depth 1 origin "$PICORV32_COMMIT"
+          timeout 180 git -C "$PICORV32_DIR" -c core.symlinks=false -c protocol.allow=never -c protocol.https.allow=always -c filter.lfs.smudge= -c filter.lfs.required=false fetch --depth 1 origin "$PICORV32_COMMIT"
           git -C "$PICORV32_DIR" -c core.symlinks=false -c filter.lfs.smudge= -c filter.lfs.required=false checkout FETCH_HEAD
           bash cores/picorv32/adapter/build_sim.sh
 
@@ -506,7 +506,7 @@ jobs:
           GIT_LFS_SKIP_SMUDGE: "1"
         run: |
           rm -rf "$CORE_SRC_DIR"
-          GIT_SAFE_OPTS=(-c core.symlinks=false -c protocol.allow=https -c filter.lfs.smudge= -c filter.lfs.required=false)
+          GIT_SAFE_OPTS=(-c core.symlinks=false -c protocol.allow=never -c protocol.https.allow=always -c filter.lfs.smudge= -c filter.lfs.required=false)
           if [ -n "$CORE_COMMIT" ]; then
             git -c core.symlinks=false init "$CORE_SRC_DIR"
             git -C "$CORE_SRC_DIR" config core.symlinks false
