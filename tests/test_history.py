@@ -134,28 +134,30 @@ def _make_compare_json(
     if include_extra_test:
         res_a.append(
             runner.TestResult(
-                name="crc32",
+                name="bench_extra",
                 suite="bench",
-                rel_dir="bench/embench_iot/crc32",
+                rel_dir="bench/custom/bench_extra",
                 status=runner.ST_PASS,
                 cycles=5000,
                 instret=3000,
                 cpi=1.667,
                 text_bytes=2048,
                 visibility="public",
+                perf_track="compute",
             )
         )
         res_b.append(
             runner.TestResult(
-                name="crc32",
+                name="bench_extra",
                 suite="bench",
-                rel_dir="bench/embench_iot/crc32",
+                rel_dir="bench/custom/bench_extra",
                 status=runner.ST_PASS,
                 cycles=10000,
                 instret=3000,
                 cpi=3.333,
                 text_bytes=2400,
                 visibility="public",
+                perf_track="compute",
             )
         )
     if include_hidden:
@@ -435,12 +437,13 @@ class TestHistoryAntiCheatRedaction(unittest.TestCase):
             payload = history.build_history_report_payload(hist_path)
             assert payload is not None
 
-            # 确认隐藏测试状态回归被捕获（严格盲测匿名化为 hidden_func_01，不泄漏真实题名与原因/期望值）
-            pico_regs = diff_doc["test_diffs_by_core"]["picorv32"]["status_regressions"]
-            self.assertEqual(len(pico_regs), 1)
-            self.assertEqual(pico_regs[0]["test"], "hidden_func_01")
-            self.assertEqual(pico_regs[0]["visibility"], "hidden")
-            self.assertIn("`hidden_func_01` 🔒", diff_md)
+            # 确认历史账本不落盘任何隐藏单题明细，并通过 core_diffs 捕获隐藏回归与认证降级
+            self.assertEqual(rec1["tests"]["picorv32"].get("hidden_func_01"), None)
+            self.assertTrue(all(m["visibility"] != "hidden" for m in rec3["tests"]["picorv32"].values()))
+            self.assertEqual(diff_doc["verdict"], "REGRESSION")
+            pico_cd = next(c for c in diff_doc["core_diffs"] if c["core"] == "picorv32")
+            self.assertTrue(pico_cd["certification_regressed"])
+            self.assertEqual(pico_cd["hidden_pass_count"]["delta"], -1)
 
             # 全量产物零敏感泄漏核验（含真实隐藏题名）
             all_serialized = "\n".join([
@@ -648,7 +651,7 @@ class TestHistoryRegressionDiff(unittest.TestCase):
             f1.write_text(json.dumps(_make_compare_json(pico_cm_cycles=2500, upstream_pico_commit=COMMIT_A, rtl_hash_pico=RTL_HASH_A)), encoding="utf-8")
             # v2: picorv32 rv32ui_add 回归 FAIL + coremark_o2 变慢 +12% (2800) + RTL 变更
             f2.write_text(json.dumps(_make_compare_json(pico_cm_cycles=2800, pico_add_status=runner.ST_FAIL_WRONG, pico_text=13200, upstream_pico_commit=COMMIT_B, rtl_hash_pico=RTL_HASH_B)), encoding="utf-8")
-            # v3: picorv32 修复 rv32ui_add + coremark_o2 优化至 2000 (-20% vs v1) + 新增 crc32
+            # v3: picorv32 修复 rv32ui_add + coremark_o2 优化至 2000 (-20% vs v1) + 新增 bench_extra
             f3.write_text(json.dumps(_make_compare_json(pico_cm_cycles=2000, include_extra_test=True, upstream_pico_commit=COMMIT_B, rtl_hash_pico=RTL_HASH_B)), encoding="utf-8")
             # v4: 仅微小噪声 (+0.4%: 2510 vs 2500)，低于默认 2.0% 阈值
             f4.write_text(json.dumps(_make_compare_json(pico_cm_cycles=2510, upstream_pico_commit=COMMIT_A, rtl_hash_pico=RTL_HASH_A)), encoding="utf-8")
@@ -675,13 +678,13 @@ class TestHistoryRegressionDiff(unittest.TestCase):
             self.assertIn("rv32ui_add", md12)
             self.assertIn("+12.00%", md12)
 
-            # v2 -> v3: 状态修复 + 认证恢复 + 性能大涨 + 新增测试 crc32
+            # v2 -> v3: 状态修复 + 认证恢复 + 性能大涨 + 新增测试 bench_extra
             d23 = history.diff_snapshots(r2, r3, cycle_threshold_pct=2.0)
             self.assertEqual(d23["verdict"], "IMPROVED")
             self.assertEqual(d23["totals"]["status_fixes"], 1)
             self.assertEqual(d23["totals"]["cert_recoveries"], 1)
             self.assertEqual(d23["totals"]["perf_improvements"], 1)
-            self.assertEqual(d23["totals"]["added_tests"], 2)  # ibex + picorv32 各增 crc32
+            self.assertEqual(d23["totals"]["added_tests"], 2)  # ibex + picorv32 各增 bench_extra
             self.assertLess(d23["test_diffs_by_core"]["picorv32"]["summary"]["geomean_cycle_ratio_target_over_base"], 1.0)
 
             # v1 -> v4: 0.4% 微小波动低于 2.0% 阈值 -> UNCHANGED

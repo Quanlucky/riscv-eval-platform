@@ -114,7 +114,7 @@ class TestBenchmarkTier(unittest.TestCase):
             runner.TestResult(name="coremark_o2", suite="bench", rel_dir="<hidden>/coremark_o2", status=runner.ST_PASS, cycles=480000, instret=313000, cpi=1.534, text_bytes=8000, score="2.083", visibility="hidden", benchmark_tier="shortened_sim"),
         ]
 
-        with tempfile.TemporaryDirectory(prefix="w66a_test_") as td:
+        with tempfile.TemporaryDirectory(prefix="bench_tier_ut_") as td:
             root = Path(td)
             j_short = root / "single_short.json"
             m_short = root / "single_short.md"

@@ -27,6 +27,10 @@
       "default": "public",
       "description": "可选：测试可见性（public=主仓公开集，默认；hidden=主仓外私有隐藏集，失败时严格脱敏不泄漏输入、日志与黄金答案）"
     },
+    "perf_track": {
+      "enum": ["compute", "control", "memory", "composite"],
+      "description": "可选：性能基准所属能力赛道（compute=计算 / control=控制流 / memory=访存 / composite=综合），用于对外按赛道聚合评分而不暴露单题名"
+    },
     "benchmark_tier": {
       "enum": ["shortened_sim", "formal_hardware"],
       "default": "shortened_sim",
@@ -128,12 +132,17 @@
     "measure_region": {
       "type": "object",
       "additionalProperties": false,
-      "description": "可选：显式描述周期/指令性能统计区间的起止语义与计时源",
+      "description": "可选：显式描述周期/指令性能统计区间的起止语义、计时源及起停表前后非计时窗口允许上界",
       "properties": {
         "start": { "type": "string", "minLength": 1 },
         "end": { "type": "string", "minLength": 1 },
         "counter": { "enum": ["mcycle_minstret", "rdcycle_rdinstr", "mmio_mtime", "mixed"] },
-        "description": { "type": "string" }
+        "description": { "type": "string" },
+        "max_pre_cycles": { "type": "integer", "minimum": 0, "description": "可选：起表前允许的非计时窗口拍数上限（缺省沿用平台默认阈值）" },
+        "max_post_cycles": { "type": "integer", "minimum": 0, "description": "可选：停表后允许的非计时窗口拍数上限（缺省沿用平台默认阈值）" },
+        "max_pre_ratio": { "type": "number", "minimum": 0, "maximum": 0.95, "description": "可选：起表前非计时窗口占总拍数比例上限（缺省 0.35）" },
+        "max_post_ratio": { "type": "number", "minimum": 0, "maximum": 0.95, "description": "可选：停表后非计时窗口占总拍数比例上限（可选补充比例约束）" },
+        "max_overhead_ratio": { "type": "number", "minimum": 0, "maximum": 0.95, "description": "可选：起表前与停表后非计时窗口合计占总拍数比例上限（缺省 0.50）" }
       }
     },
     "run": {

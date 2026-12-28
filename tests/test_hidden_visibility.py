@@ -108,10 +108,12 @@ class TestHiddenVisibilityAntiCheat(unittest.TestCase):
 
         md, cmp_json = runner.build_comparison_report([cfg_a, cfg_b], [res_a, res_b])
         self.assertTrue(cmp_json["has_hidden"])
+        self.assertTrue(cmp_json["hidden_rows_omitted"])
         self.assertIn("公开分", md)
         self.assertIn("隐藏分", md)
-        # 严格盲测脱敏：对外输出仅使用匿名代号 hidden_func_01 / hidden_perf_01，严禁暴露真实题名
-        self.assertIn("`hidden_func_01` 🔒", md)
+        # 默认对外输出不暴露任何隐藏逐题行（仅留公开行），严禁暴露真实题名或单题代号
+        self.assertEqual([r["name"] for r in cmp_json["rows"]], ["rv32ui_add", "coremark_o2"])
+        self.assertNotIn("hidden_func_01", md)
         dumped_cmp = json.dumps(cmp_json, ensure_ascii=False)
         for real_name in ("hid_func_1", "hid_perf_1"):
             self.assertNotIn(real_name, md)
@@ -123,6 +125,9 @@ class TestHiddenVisibilityAntiCheat(unittest.TestCase):
         self.assertEqual(lb_map["ibex"]["public_score"], 100.0)
         self.assertEqual(lb_map["ibex"]["hidden_score"], 100.0)
         self.assertEqual(lb_map["ibex"]["certification"], runner.CERT_CERTIFIED)
+        # 验证代码密度分基于原始 .text 体积正确计算（绝不因隐藏行裁剪而归零）
+        self.assertEqual(lb_map["ibex"]["code_density_score"], 100.0)
+        self.assertEqual(lb_map["picorv32"]["code_density_score"], 100.0)
 
         # picorv32 隐藏功能失败 -> DISQUALIFIED 且隐藏分明显低于 ibex
         self.assertEqual(lb_map["picorv32"]["certification"], runner.CERT_DISQUALIFIED)
@@ -423,25 +428,36 @@ class TestHiddenVisibilityAntiCheat(unittest.TestCase):
                 row["picorv32"]["rel_dir"] = "/private/secret/hid_case_1"
 
         with tempfile.TemporaryDirectory(prefix="hidden_vis_html_sc_") as tmp:
+            # 模拟即使有人向 report.py / scorecard 喂入含隐藏行的 JSON，参赛者视角仍纵深裁剪全部隐藏逐题行
+            md_dbg, cmp_dbg = runner.build_comparison_report(
+                [cfg_a, cfg_b], [res_a, res_b], include_hidden_rows=True
+            )
+            for row in cmp_dbg["rows"]:
+                if row.get("visibility") == "hidden":
+                    row["name"] = "hid_case_1"
+                    row["picorv32"]["name"] = "hid_case_1"
+                    row["picorv32"]["reason"] = "LEAK_INJECTED_GOLDEN_778899"
+                    row["picorv32"]["rel_dir"] = "/private/secret/hid_case_1"
+
             cmp_path = Path(tmp) / "compare_ibex_vs_picorv32.json"
-            cmp_path.write_text(json.dumps(cmp_json), encoding="utf-8")
-            payload = report.build_report_payload("compare", cmp_json, cmp_path, None)
+            cmp_path.write_text(json.dumps(cmp_dbg), encoding="utf-8")
+            payload = report.build_report_payload("compare", cmp_dbg, cmp_path, None)
+            self.assertTrue(all(r.get("visibility") != "hidden" for r in payload["rows"]))
             html = report.render_html(payload)
             self.assertNotIn("LEAK_INJECTED_GOLDEN_778899", html)
             self.assertNotIn("/private/secret/hid_case_1", html)
             self.assertNotIn("hid_case_1", html)
-            self.assertIn("hidden_func_01", html)
-            self.assertIn("公开 / 隐藏测试分离与防作弊脱敏", html)
+            self.assertIn("公开 / 隐藏测试分离与四赛道聚合脱敏", html)
             self.assertIn("tbl-vis-pills", html)
             # 0-CDN 检查
             self.assertNotRegex(html, r'<(script|link)[^>]+https?://')
 
-            # PR Scorecard 双维展示与严格盲测脱敏防泄漏
-            sc_md = format_pr_scorecard.render_scorecard(cmp_json, "picorv32")
+            # PR Scorecard 双维展示与严格禁出隐藏逐题行
+            sc_md = format_pr_scorecard.render_scorecard(cmp_dbg, "picorv32")
             self.assertIn("公开集得分 (`Public`)", sc_md)
             self.assertIn("🔒 隐藏集得分 (`Hidden`)", sc_md)
-            self.assertIn("`hidden_func_01` 🔒", sc_md)
             self.assertNotIn("hid_case_1", sc_md)
+            self.assertNotIn("hidden_func_01", sc_md)
             self.assertNotIn("LEAK_INJECTED_GOLDEN_778899", sc_md)
 
             # validate_schema.py --dump 对隐藏 signature 用例严禁写 actual.sig 且脱敏报错
@@ -596,12 +612,12 @@ class TestHiddenVisibilityAntiCheat(unittest.TestCase):
             self.assertEqual(st, runner.ST_PASS)
             self.assertIsNone(sc)
 
-            # 3) write_outputs / report.py(single) / compare / scorecard 全链路盲测匿名化 + 剥离隐藏 score
+            # 3) write_outputs 默认裁剪全部隐藏逐题行，仅保留四赛道聚合汇总；显式 include_hidden_rows=True 才输出剥离指纹后的匿名行
             core_cfg = runner.load_core_config("picorv32")
             raw_results = [
                 runner.TestResult(name="m_edge", suite="custom", rel_dir="bench/custom/m_edge", status=runner.ST_PASS, cycles=500, instret=100, cpi=5.0, visibility="public"),
-                runner.TestResult(name="secret_bench_alpha", suite="bench", rel_dir="<hidden>/secret_bench_alpha", status=runner.ST_PASS, cycles=12000, instret=3000, cpi=4.0, score="1.234", visibility="hidden"),
-                runner.TestResult(name="secret_bench_beta", suite="bench", rel_dir="<hidden>/secret_bench_beta", status=runner.ST_FAIL_WRONG, reason="RAW_EXP=0xdead", visibility="hidden"),
+                runner.TestResult(name="secret_bench_alpha", suite="bench", rel_dir="<hidden>/secret_bench_alpha", status=runner.ST_PASS, cycles=12000, instret=3000, cpi=4.0, time_100mhz_us=120.0, text_bytes=4096, score="1.234", visibility="hidden", perf_track="compute"),
+                runner.TestResult(name="secret_bench_beta", suite="bench", rel_dir="<hidden>/secret_bench_beta", status=runner.ST_FAIL_WRONG, reason="RAW_EXP=0xdead", visibility="hidden", perf_track="memory"),
             ]
             j_path = Path(tmp) / "results.json"
             c_path = Path(tmp) / "summary.csv"
@@ -613,40 +629,53 @@ class TestHiddenVisibilityAntiCheat(unittest.TestCase):
                 c_path.read_text(encoding="utf-8"),
                 m_path.read_text(encoding="utf-8"),
             ])
-            self.assertIn("hidden_perf_01", all_out)
-            self.assertIn("hidden_perf_02", all_out)
-            for secret in ("secret_bench_alpha", "secret_bench_beta", "1.234", "RAW_EXP"):
+            j_doc = json.loads(j_path.read_text(encoding="utf-8"))
+            self.assertTrue(j_doc["hidden_rows_omitted"])
+            self.assertEqual([r["name"] for r in j_doc["results"]], ["m_edge"])
+            self.assertEqual(j_doc["counts"]["PASS"], 2)
+            self.assertEqual(j_doc["counts"]["FAIL_WRONG_RESULT"], 1)
+            self.assertEqual(j_doc["hidden_perf_summary"]["tracks"]["compute"]["pass"], 1)
+            self.assertEqual(j_doc["hidden_perf_summary"]["tracks"]["memory"]["fail"], 1)
+            for secret in ("secret_bench_alpha", "secret_bench_beta", "hidden_perf_01", "1.234", "RAW_EXP", "4096", "12000"):
                 self.assertNotIn(secret, all_out)
 
-            # 单核 report.py 也零泄漏
-            j_doc = json.loads(j_path.read_text(encoding="utf-8"))
+            # 单核 report.py 也零泄漏且总题数准确
             payload_s = report.build_report_payload("single", j_doc, j_path, None)
+            self.assertEqual(payload_s["total_programs"], 3)
+            self.assertEqual(len(payload_s["rows"]), 1)
             html_s = report.render_html(payload_s)
-            self.assertIn("hidden_perf_01", html_s)
             self.assertNotIn("secret_bench_alpha", html_s)
             self.assertNotIn("secret_bench_beta", html_s)
 
-    def test_hidden_coremark_embench_aggregation_and_disqualified_isolation(self) -> None:
+            # 维护者调试模式 include_hidden_rows=True：匿名化且剥离全部单题指纹字段
+            j_dbg = Path(tmp) / "results_dbg.json"
+            runner.write_outputs(raw_results, core_cfg, 1.0, j_dbg, None, None, include_hidden_rows=True)
+            dbg_doc = json.loads(j_dbg.read_text(encoding="utf-8"))
+            hid_rows = [r for r in dbg_doc["results"] if r["visibility"] == "hidden"]
+            self.assertEqual(len(hid_rows), 2)
+            for hr in hid_rows:
+                self.assertRegex(hr["name"], r"^hidden_perf_(?:\d{2,}|[0-9a-f]{8})$")
+                for fp in ("instret", "cpi", "time_100mhz_us", "text_bytes", "data_bytes", "bss_bytes", "score", "bus_wait_cycles", "stall_cycles", "flush_events"):
+                    self.assertIsNone(hr[fp], f"hidden row must strip fingerprint field {fp}")
+
+    def test_hidden_four_track_aggregation_and_disqualified_isolation(self) -> None:
         cfg_base = runner.load_core_config("picorv32")
         cfg_good = _make_ref_core_cfg("good_core")
         cfg_broken = _make_ref_core_cfg("broken_core")
 
-        # 构造 1 项公开功能 + 27 项隐藏性能（coremark_o2 + 20 项 Embench + 6 项 riscv_benchmarks/micro）
-        embench_list = [
-            "aha_mont64", "crc32", "depthconv", "edn", "huffbench",
-            "matmult_int", "md5sum", "nettle_aes", "nettle_sha256", "nsichneu",
-            "picojpeg", "qrduino", "sglib_combined", "slre", "statemate",
-            "tarfind", "ud", "cubic", "minver", "nbody",
-        ]
-        other_perf = ["median", "qsort", "rsort", "towers", "vvadd", "mem_stride"]
+        # 构造 1 项公开功能 + 四赛道隐藏性能集（使用合成抽象题名，不含真实隐藏题名）
+        compute_list = [f"bench_c{i:02d}" for i in range(1, 13)]
+        control_list = [f"bench_k{i:02d}" for i in range(1, 10)]
+        memory_list = [f"bench_m{i:02d}" for i in range(1, 6)]
 
         def _make_suite(
             cm_cyc: int,
             cm_score: str,
-            emb_cyc: int,
-            oth_cyc: int,
+            comp_cyc: int,
+            ctrl_cyc: int,
+            mem_cyc: int,
             *,
-            fail_all_but_first_emb: bool = False,
+            fail_all_but_first_compute: bool = False,
         ) -> list[runner.TestResult]:
             out = [
                 runner.TestResult(
@@ -663,81 +692,232 @@ class TestHiddenVisibilityAntiCheat(unittest.TestCase):
                     name="coremark_o2",
                     suite="bench",
                     rel_dir="<hidden>/coremark_o2",
-                    status=runner.ST_FAIL_WRONG if fail_all_but_first_emb else runner.ST_PASS,
-                    cycles=None if fail_all_but_first_emb else cm_cyc,
-                    instret=None if fail_all_but_first_emb else 5000,
-                    cpi=None if fail_all_but_first_emb else round(cm_cyc / 5000, 3),
+                    status=runner.ST_FAIL_WRONG if fail_all_but_first_compute else runner.ST_PASS,
+                    cycles=None if fail_all_but_first_compute else cm_cyc,
                     text_bytes=10000,
-                    score=None if fail_all_but_first_emb else cm_score,
+                    score=None if fail_all_but_first_compute else cm_score,
                     visibility="hidden",
+                    perf_track="composite",
                 ),
             ]
-            for idx, ename in enumerate(embench_list):
-                ok = (not fail_all_but_first_emb) or (idx == 0)
+            for idx, cname in enumerate(compute_list):
+                ok = (not fail_all_but_first_compute) or (idx == 0)
                 out.append(
                     runner.TestResult(
-                        name=ename,
+                        name=cname,
                         suite="bench",
-                        rel_dir=f"<hidden>/{ename}",
+                        rel_dir=f"<hidden>/{cname}",
                         status=runner.ST_PASS if ok else runner.ST_FAIL_WRONG,
-                        cycles=emb_cyc if ok else None,
-                        instret=1000 if ok else None,
-                        cpi=round(emb_cyc / 1000, 3) if ok else None,
+                        cycles=comp_cyc if ok else None,
                         text_bytes=4000,
                         visibility="hidden",
+                        perf_track="compute",
                     )
                 )
-            for oname in other_perf:
+            for kname in control_list:
                 out.append(
                     runner.TestResult(
-                        name=oname,
+                        name=kname,
                         suite="bench",
-                        rel_dir=f"<hidden>/{oname}",
-                        status=runner.ST_FAIL_WRONG if fail_all_but_first_emb else runner.ST_PASS,
-                        cycles=None if fail_all_but_first_emb else oth_cyc,
-                        instret=None if fail_all_but_first_emb else 1000,
-                        cpi=None if fail_all_but_first_emb else round(oth_cyc / 1000, 3),
+                        rel_dir=f"<hidden>/{kname}",
+                        status=runner.ST_FAIL_WRONG if fail_all_but_first_compute else runner.ST_PASS,
+                        cycles=None if fail_all_but_first_compute else ctrl_cyc,
                         text_bytes=3000,
                         visibility="hidden",
+                        perf_track="control",
+                    )
+                )
+            for mname in memory_list:
+                out.append(
+                    runner.TestResult(
+                        name=mname,
+                        suite="bench",
+                        rel_dir=f"<hidden>/{mname}",
+                        status=runner.ST_FAIL_WRONG if fail_all_but_first_compute else runner.ST_PASS,
+                        cycles=None if fail_all_but_first_compute else mem_cyc,
+                        text_bytes=5000,
+                        visibility="hidden",
+                        perf_track="memory",
                     )
                 )
             return out
 
-        # base: cm=10000 (score 1.0), emb=2000, oth=2000
-        res_base = _make_suite(10000, "1.000", 2000, 2000)
-        # good_core: cm=10000 (score 2.5, 1.0x), emb=1000 (2.0x -> embench_perf_score 200.0!), oth=2000 (1.0x)
-        res_good = _make_suite(10000, "2.500", 1000, 2000)
-        # broken_core: 仅过 1 题 aha_mont64 (500 cycles, 4x faster)，其余 26 项全挂 -> DISQUALIFIED
-        res_broken = _make_suite(10000, "9.999", 500, 2000, fail_all_but_first_emb=True)
+        res_base = _make_suite(10000, "1.000", 2000, 2000, 4000)
+        # good_core: compute 2.0x (200分), control 1.25x (125分), memory 4.0x (400分), composite 1.0x (100分)
+        res_good = _make_suite(10000, "2.500", 1000, 1600, 1000)
+        # broken_core: 仅过 1 题 compute (500 cycles, 4x faster)，其余 26 项全挂 -> DISQUALIFIED
+        res_broken = _make_suite(10000, "9.999", 500, 2000, 4000, fail_all_but_first_compute=True)
 
         md, cmp_json = runner.build_comparison_report(
             [cfg_base, cfg_good, cfg_broken], [res_base, res_good, res_broken]
         )
         lb_map = {e["core"]: e for e in cmp_json["leaderboard"]}
 
-        # 1) 单题 rows 中隐藏题目仍保持严格盲测脱敏（name=hidden_perf_XX 且 score=None），严禁暴露 coremark_o2 / embench 题名
+        # 1) 默认对外产物仅含公开行（0 条隐藏逐题明细），严禁暴露任何隐藏题名与单题周期
+        self.assertTrue(cmp_json["hidden_rows_omitted"])
+        self.assertEqual([r["name"] for r in cmp_json["rows"]], ["rv32ui_add"])
         dumped_rows = json.dumps(cmp_json["rows"], ensure_ascii=False)
-        for real_n in ("coremark_o2", "aha_mont64", "crc32", "median", "mem_stride"):
+        for real_n in ("coremark_o2", "bench_c01", "bench_k01", "bench_m01"):
             self.assertNotIn(real_n, dumped_rows)
             self.assertNotIn(real_n, md)
-        for row in cmp_json["rows"]:
-            if row.get("visibility") == "hidden":
-                self.assertTrue(row["name"].startswith("hidden_perf_"))
-                for cn in ("picorv32", "good_core", "broken_core"):
-                    self.assertIsNone(row[cn]["score"])
 
-        # 2) 聚合总榜正常保留 coremark_o2 数值，且 embench_perf_score 仅计入 20 项 Embench（不混入 coremark 或 riscv_benchmarks）
+        # 2) 四赛道聚合分精确计算，移除 embench_perf_score，代码密度分不归零，核级 coremark_o2 正常保留
+        self.assertNotIn("embench_perf_score", lb_map["good_core"])
+        self.assertAlmostEqual(lb_map["good_core"]["perf_track_scores"]["compute"], 200.0, places=1)
+        self.assertAlmostEqual(lb_map["good_core"]["perf_track_scores"]["control"], 125.0, places=1)
+        self.assertAlmostEqual(lb_map["good_core"]["perf_track_scores"]["memory"], 400.0, places=1)
+        self.assertAlmostEqual(lb_map["good_core"]["perf_track_scores"]["composite"], 100.0, places=1)
+        self.assertEqual(lb_map["good_core"]["code_density_score"], 100.0)
         self.assertAlmostEqual(lb_map["picorv32"]["coremark_o2"], 1.0, places=3)
         self.assertAlmostEqual(lb_map["good_core"]["coremark_o2"], 2.5, places=3)
         self.assertIsNone(lb_map["broken_core"]["coremark_o2"])
-        self.assertAlmostEqual(lb_map["good_core"]["embench_perf_score"], 200.0, places=1)
 
-        # 3) DISQUALIFIED 故障核绝不坍缩正常核的 27 题共同性能交集，且故障核自身性能分按 1/27 覆盖率折算惩罚
+        # 3) DISQUALIFIED 故障核绝不坍缩正常核的 27 题共同性能交集，且故障核自身性能分与赛道分均按覆盖率折算惩罚
         self.assertEqual(lb_map["good_core"]["perf_common_count"], 27)
         self.assertEqual(lb_map["picorv32"]["perf_common_count"], 27)
         self.assertEqual(lb_map["broken_core"]["certification"], runner.CERT_DISQUALIFIED)
-        # broken_core 在唯一通过项上 4.0x (400分)，折算 1/27 -> 约 14.8 分，绝不能刷到 400 分
         self.assertAlmostEqual(lb_map["broken_core"]["perf_score"], round(400.0 / 27.0, 1), places=1)
+        self.assertAlmostEqual(lb_map["broken_core"]["perf_track_scores"]["compute"], round(400.0 / 12.0, 1), places=1)
+        self.assertEqual(lb_map["broken_core"]["perf_track_scores"]["control"], 0.0)
+        self.assertEqual(lb_map["broken_core"]["perf_track_scores"]["memory"], 0.0)
+        self.assertEqual(lb_map["broken_core"]["perf_track_scores"]["composite"], 0.0)
+
+        # 4) PR Scorecard 正确渲染四赛道汇总表且无隐藏单题明细
+        sc_md = format_pr_scorecard.render_scorecard(cmp_json, "good_core")
+        self.assertIn("四赛道性能聚合得分", sc_md)
+        self.assertIn("计算赛道 (`compute`)", sc_md)
+        self.assertIn("控制流赛道 (`control`)", sc_md)
+        self.assertIn("访存赛道 (`memory`)", sc_md)
+        self.assertIn("综合赛道 (`composite`)", sc_md)
+        self.assertNotIn("PR 初审评测成绩单", sc_md)
+        self.assertNotIn("hidden_perf_", sc_md)
+
+    def test_salted_hidden_alias_stable_and_insertion_invariant(self) -> None:
+        base_items = [
+            ("bench_a", "bench", runner.VIS_HIDDEN),
+            ("bench_b", "bench", runner.VIS_HIDDEN),
+            ("bench_c", "bench", runner.VIS_HIDDEN),
+        ]
+        m1 = runner.build_hidden_alias_map(base_items, salt="salt-alpha")
+        m2 = runner.build_hidden_alias_map(base_items, salt="salt-alpha")
+        m_other = runner.build_hidden_alias_map(base_items, salt="salt-beta")
+        self.assertEqual(m1, m2)
+        self.assertNotEqual(m1, m_other)
+        for alias in m1.values():
+            self.assertRegex(alias, r"^hidden_perf_[0-9a-f]{8}$")
+
+        # 增删题目后已有题目的加盐代号绝不顺移
+        expanded = [("bench_0_new", "bench", runner.VIS_HIDDEN)] + base_items
+        m_exp = runner.build_hidden_alias_map(expanded, salt="salt-alpha")
+        for k in ("bench_a", "bench_b", "bench_c"):
+            self.assertEqual(m_exp[k], m1[k])
+
+    def test_hidden_run_one_disables_csr_instret_and_discards_reported_instret(self) -> None:
+        from unittest import mock
+
+        core_cfg = runner.load_core_config("picorv32")
+        with tempfile.TemporaryDirectory(prefix="hidden_instret_ut_") as tmp:
+            tmp_path = Path(tmp)
+            test_dir = tmp_path / "priv_suite" / "bench_secret_1"
+            test_dir.mkdir(parents=True)
+            yaml_path = test_dir / "test.yaml"
+            yaml_path.write_text("schema_version: 1\n", encoding="utf-8")
+            doc = {
+                "schema_version": 1,
+                "name": "bench_secret_1",
+                "suite": "bench",
+                "visibility": runner.VIS_HIDDEN,
+                "perf_track": "compute",
+                "description": "hidden instret closure test",
+                "isa": {"march": "rv32i", "mabi": "ilp32", "requires": ["I"]},
+                "build": {"opt": "O2"},
+                "run": {"max_cycles": 50000},
+                "check": {"mode": "uart_regex", "pass_regex": r"RESULT:\s*PASS"},
+                "metrics": {
+                    "cycles_regex": r"CYCLES:\s*0x([0-9a-fA-F]+)",
+                    "instret_regex": r"INSTRET:\s*0x([0-9a-fA-F]+)",
+                },
+            }
+            out_root = tmp_path / "out"
+            run_dir = out_root / "bench_secret_1" / "run"
+            run_dir.mkdir(parents=True)
+            (run_dir / core_cfg.log_file).write_text(
+                "CYCLES: 0x00000640\nINSTRET: 0xDEADBEEF\nRESULT: PASS\n",
+                encoding="utf-8",
+            )
+            (run_dir / "sim_stdout.txt").write_text(
+                "Executed cycles: 2200\nHost timer reads: count=2 span=1600 samples=200,1800\n",
+                encoding="utf-8",
+            )
+            # 1) no_run 模式下即使串口打印了伪造 INSTRET，隐藏题也必须丢弃
+            res_h = runner.run_one(yaml_path, doc, core_cfg, out_root, 30.0, no_run=True, ibex_trace=False)
+            self.assertEqual(res_h.status, runner.ST_PASS)
+            self.assertEqual(res_h.perf_track, "compute")
+            self.assertIsNone(res_h.instret)
+            self.assertIsNone(res_h.cpi)
+
+            # 2) 公开题对照：照常保留 instret 与 cpi
+            pub_doc = dict(doc, visibility=runner.VIS_PUBLIC)
+            res_p = runner.run_one(yaml_path, pub_doc, core_cfg, out_root, 30.0, no_run=True, ibex_trace=False)
+            self.assertEqual(res_p.status, runner.ST_PASS)
+            self.assertEqual(res_p.instret, 0xDEADBEEF)
+            self.assertIsNotNone(res_p.cpi)
+
+            # 3) 真实编译路径下隐藏题自动注入 -DBENCH_NO_CSR
+            captured_envs: list[dict[str, str]] = []
+
+            def fake_subproc(cmd, **kwargs):
+                captured_envs.append(dict(kwargs.get("env") or {}))
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            with mock.patch.object(runner.os, "name", "posix"), mock.patch.object(
+                runner.subprocess, "run", side_effect=fake_subproc
+            ):
+                runner.run_one(yaml_path, doc, core_cfg, out_root, 30.0, no_run=False, ibex_trace=False)
+            self.assertTrue(captured_envs)
+            self.assertIn("-DBENCH_NO_CSR", captured_envs[0].get("EXTRA_CFLAGS", ""))
+
+    def test_print_terminal_comparison_omits_hidden_rows_by_default(self) -> None:
+        import io
+        from contextlib import redirect_stdout
+
+        cfg_a = runner.load_core_config("picorv32")
+        cfg_b = _make_ref_core_cfg("ref_core")
+        res_a = [
+            runner.TestResult(name="m_edge", suite="custom", rel_dir="bench/custom/m_edge", status=runner.ST_PASS, cycles=500, instret=100, cpi=5.0, visibility="public"),
+            runner.TestResult(name="secret_bench_z", suite="bench", rel_dir="<hidden>/secret_bench_z", status=runner.ST_PASS, cycles=123456, visibility="hidden", perf_track="compute"),
+        ]
+        res_b = [
+            runner.TestResult(name="m_edge", suite="custom", rel_dir="bench/custom/m_edge", status=runner.ST_PASS, cycles=250, instret=100, cpi=2.5, visibility="public"),
+            runner.TestResult(name="secret_bench_z", suite="bench", rel_dir="<hidden>/secret_bench_z", status=runner.ST_PASS, cycles=61728, visibility="hidden", perf_track="compute"),
+        ]
+        _, cmp_json = runner.build_comparison_report([cfg_a, cfg_b], [res_a, res_b])
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            runner.print_terminal_comparison([cfg_a, cfg_b], [res_a, res_b], cmp_json=cmp_json)
+        out = buf.getvalue()
+        self.assertIn("m_edge", out)
+        self.assertNotIn("secret_bench_z", out)
+        self.assertNotIn("123456", out)
+        self.assertNotIn("hidden_perf_", out)
+
+    def test_ci_workflow_and_sensitive_blocklist_guards(self) -> None:
+        import check_sensitive_files
+
+        ci_text = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        self.assertNotIn("--include-hidden-rows", ci_text)
+        self.assertIn("Invalid suite_file input", ci_text)
+
+        bl = check_sensitive_files.load_name_blocklist(env_value="secret_kernel_x, other_bench\n# comment\n")
+        self.assertEqual(bl, ["secret_kernel_x", "other_bench"])
+        with tempfile.TemporaryDirectory(prefix="bl_guard_ut_") as td:
+            root = Path(td)
+            f_bad = root / "leak.py"
+            f_bad.write_text('TESTS = ["secret-kernel-x"]\n', encoding="utf-8")
+            f_ok = root / "clean.py"
+            f_ok.write_text('TESTS = ["bench_a"]\n', encoding="utf-8")
+            self.assertEqual(len(check_sensitive_files.check_file_name_blocklist(f_bad, root, bl)), 1)
+            self.assertEqual(check_sensitive_files.check_file_name_blocklist(f_ok, root, bl), [])
 
     def test_rerun_failed_validates_core_yaml_boundary_and_maps_hidden_alias(self) -> None:
         from unittest import mock
@@ -827,6 +1007,7 @@ class TestHiddenVisibilityAntiCheat(unittest.TestCase):
                     str(priv_dir),
                     "--out-root",
                     str(td_p / "out"),
+                    "--include-hidden-rows",
                     "--no-html",
                     "--no-history",
                 ])
@@ -838,6 +1019,73 @@ class TestHiddenVisibilityAntiCheat(unittest.TestCase):
             self.assertEqual(by_name["hidden_perf_01"]["status"], "PASS")
             self.assertEqual(by_name["hidden_perf_01"]["cycles"], 900)
             self.assertNotIn("alpha_perf", res_json.read_text(encoding="utf-8"))
+
+            # 3) 默认省略隐藏行模式下，--rerun-failed 根据 hidden_perf_summary.failed_tracks 自动重跑失败赛道
+            for tname, trk in (("alpha_perf", "compute"), ("beta_perf", "memory")):
+                (priv_dir / tname / "test.yaml").write_text(
+                    f"schema_version: 1\nname: {tname}\nsuite: bench\nvisibility: hidden\nperf_track: {trk}\n"
+                    "description: hidden perf\nisa:\n  march: rv32i\n  mabi: ilp32\n  requires: [I]\n"
+                    "build:\n  opt: O2\nrun:\n  max_cycles: 50000\n"
+                    "check:\n  mode: uart_regex\n  pass_regex: '^RESULT: PASS$'\n",
+                    encoding="utf-8",
+                )
+            omitted_json = td_p / "results_omitted.json"
+            omitted_json.write_text(
+                json.dumps({
+                    "core": "picorv32",
+                    "core_yaml": "cores/picorv32/core.yaml",
+                    "hidden_rows_omitted": True,
+                    "hidden_perf_summary": {
+                        "has_hidden": True,
+                        "total": 2,
+                        "pass": 1,
+                        "fail": 1,
+                        "skip": 0,
+                        "gated": 0,
+                        "tracks": {"compute": {"total": 1, "pass": 0, "fail": 1, "skip": 0, "gated": 0}},
+                        "failed_tracks": ["compute"],
+                    },
+                    "results": [],
+                }),
+                encoding="utf-8",
+            )
+            seen_track_rerun: list[str] = []
+
+            def fake_run_track(core_cfg, tasks, schema_errs, *args, **kwargs):
+                seen_track_rerun.extend(doc["name"] for _, doc in tasks)
+                return (
+                    [
+                        runner.TestResult(
+                            name=doc["name"],
+                            suite=doc["suite"],
+                            rel_dir=f"<hidden>/{doc['name']}",
+                            status=runner.ST_PASS,
+                            cycles=850,
+                            visibility="hidden",
+                            perf_track=doc.get("perf_track"),
+                        )
+                        for _, doc in tasks
+                    ],
+                    0.3,
+                    None,
+                )
+
+            with mock.patch.object(runner, "run_single_core", side_effect=fake_run_track):
+                rc_trk = runner.main([
+                    "--rerun-failed",
+                    str(omitted_json),
+                    "--extra-bench-dir",
+                    str(priv_dir),
+                    "--out-root",
+                    str(td_p / "out2"),
+                    "--no-html",
+                    "--no-history",
+                ])
+            self.assertEqual(rc_trk, 0)
+            self.assertEqual(seen_track_rerun, ["alpha_perf"])
+            omitted_merged = json.loads(omitted_json.read_text(encoding="utf-8"))
+            self.assertEqual(omitted_merged["results"], [])
+            self.assertEqual(omitted_merged["counts"]["PASS"], 1)
 
 
 if __name__ == "__main__":

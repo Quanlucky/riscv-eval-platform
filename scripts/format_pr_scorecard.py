@@ -27,7 +27,14 @@ import sys
 from pathlib import Path
 from typing import Any
 
-HIDDEN_ALIAS_RE = re.compile(r"^hidden_(?:perf|func)_\d{2,}$")
+HIDDEN_ALIAS_RE = re.compile(r"^hidden_(?:perf|func)_(?:\d{2,}|[0-9a-f]{8})$")
+PERF_TRACK_ORDER = ("compute", "control", "memory", "composite")
+PERF_TRACK_LABELS_ZH = {
+    "compute": "计算赛道 (`compute`)",
+    "control": "控制流赛道 (`control`)",
+    "memory": "访存赛道 (`memory`)",
+    "composite": "综合赛道 (`composite`)",
+}
 
 
 def _sanitize_md_inline(text: Any, max_len: int = 140) -> str:
@@ -160,11 +167,18 @@ def render_scorecard(
     if cert == "CERTIFIED":
         cert_badge = f"✅ **CERTIFIED（正式上榜 · 名次 #{target_lb.get('rank')}）**"
     elif cert == "DISQUALIFIED":
-        bad = [
-            hidden_alias_map.get(str(x), str(x))
-            for x in (target_lb.get("failed_func_tests") or target_lb.get("failed_perf_tests") or [])
-        ]
-        bad_s = "、".join(f"`{x}`" for x in bad) if bad else "存在失败项"
+        raw_bad = target_lb.get("failed_func_tests") or target_lb.get("failed_perf_tests") or []
+        pub_bad: list[str] = []
+        hid_bad_cnt = 0
+        for x in raw_bad:
+            sx = str(x)
+            if sx in hidden_alias_map or HIDDEN_ALIAS_RE.match(sx):
+                hid_bad_cnt += 1
+            else:
+                pub_bad.append(_sanitize_md_inline(sx, max_len=64))
+        if hid_bad_cnt > 0:
+            pub_bad.append(f"隐藏项 ({hid_bad_cnt})")
+        bad_s = "、".join(f"`{x}`" for x in pub_bad) if pub_bad else "存在失败项"
         cert_badge = f"⚠️ **DISQUALIFIED（未过功能门禁·仅性能参考，失败项：{bad_s}）**"
     else:
         cert_badge = "ℹ️ **UNVERIFIED（未含功能合规组）**"
@@ -215,8 +229,9 @@ def render_scorecard(
             f"`rtl_tree_sha256={str(up.get('rtl_tree_sha256', ''))[:12]}...`{snap_s}）"
         )
 
-    perf_basis = target_lb.get("perf_basis") or ("perf_bench" if perf_rows else "all_common_fallback")
-    is_perf_fallback = (len(perf_rows) == 0) or (perf_basis != "perf_bench")
+    perf_total_cnt = int(target_lb.get("perf_total_count") or len(perf_rows))
+    perf_basis = target_lb.get("perf_basis") or ("perf_bench" if perf_total_cnt > 0 else "all_common_fallback")
+    is_perf_fallback = (perf_total_cnt == 0) or (perf_basis != "perf_bench")
     marker_line = comment_marker.strip() or f"<!-- riscv-eval-scorecard:{target_core} -->"
     safe_target_disp = _sanitize_md_inline(target_lb.get("display_name", target_core), max_len=100)
     safe_base_disp = _sanitize_md_inline(base_lb.get("display_name", baseline) if base_lb else baseline, max_len=100)
@@ -234,8 +249,8 @@ def render_scorecard(
         heading = f"## 🏆 自动打榜评测成绩单：`{target_core}` ({safe_target_disp})"
         composite_label = "**综合总分 (`Composite`)**"
         composite_note = "`65% 同频速度 + 25% 功能合规 + 10% 代码密度`（超 `100` 即优于基线）"
-        perf_note = f"严格基于 `{len(perf_rows)}` 项性能组几何平均周期比（本核 {perf_ratio_s}，越低越快）"
-        density_note = "性能组 `.text` 字节数几何平均反比"
+        perf_note = f"严格基于 `{perf_total_cnt}` 项性能组几何平均周期比（本核 {perf_ratio_s}，越低越快）"
+        density_note = "性能组 `.text` 字节数几何平均反比（基于原始体积聚合，不暴露单题代码指纹）"
         stage_notice = []
 
     lines: list[str] = [
@@ -295,22 +310,72 @@ def render_scorecard(
             f"{e['code_density_score']:.1f} | {st} |"
         )
 
-    # --- 三、性能组逐题得分 ---
-    if perf_rows:
+    # --- 三、性能组得分（对外严格按四赛道聚合展示，严禁输出隐藏单题明细与单题周期指纹） ---
+    track_details = target_lb.get("perf_track_details") if isinstance(target_lb.get("perf_track_details"), dict) else {}
+    track_scores = target_lb.get("perf_track_scores") if isinstance(target_lb.get("perf_track_scores"), dict) else {}
+    active_tracks = [
+        tk for tk in PERF_TRACK_ORDER
+        if (isinstance(track_details.get(tk), dict) and (track_details[tk].get("total") or 0) > 0)
+        or (track_scores.get(tk) is not None)
+    ]
+    public_perf_rows = [r for r in perf_rows if not _is_hidden_row(r, r.get(target_core) or {})]
+
+    if active_tracks:
         lines.extend([
             "",
-            f"### 三、性能基准逐题得分（共 {len(perf_rows)} 项 · 单项标杆 `{baseline} = 100.0`，无上限）",
+            f"### 三、四赛道性能聚合得分（共 {perf_total_cnt} 项 · 赛道标杆 `{baseline} = 100.0`，无上限）",
             "",
-            f"> **怎么看单项好坏**：`单项得分 = 100 × 基线周期 / 本核周期`。**`> 100`** 表示比基线 `{baseline}` 更快（🔥 显著超越 / 🚀 超越），**`85~100`** 接近基线（✅），**`50~85`** 中等（🟡），**`< 50`** 明显落后需排查瓶颈（🔴）。",
+            f"> **防作弊与计分说明**：隐藏性能基准按硬件能力维度划分为 **计算 / 控制流 / 访存 / 综合** 四个赛道，对外仅输出赛道聚合得分与通过统计，**不暴露单题名、单题周期与代码指纹**。`赛道得分 = 100 / 赛道几何平均周期比`（**`> 100`** 表示超越基线 `{baseline}`）。",
+            "",
+            "| 性能赛道 | 通过 / 总数 | 相对基线周期比 | 赛道得分 / 标杆(100) | 评级 |",
+            "| :--- | :---: | ---: | ---: | :--- |",
+        ])
+        scored_tracks: list[tuple[float, str]] = []
+        for tk in active_tracks:
+            td = track_details.get(tk) if isinstance(track_details.get(tk), dict) else {}
+            t_sc = td.get("score") if "score" in td else track_scores.get(tk)
+            t_rt = td.get("cycle_ratio")
+            t_pass = td.get("pass")
+            t_tot = td.get("total")
+            t_fail = td.get("fail") or 0
+            cnt_cell = f"`{t_pass} / {t_tot}`" if (t_pass is not None and t_tot is not None) else "-"
+            rt_cell = f"**{t_rt:.2f}x**" if t_rt is not None else "-"
+            sc_cell = f"**{t_sc:.1f}** / 100" if t_sc is not None else "-"
+            t_status = "PASS" if (t_fail == 0 and t_sc is not None) else ("FAIL_WRONG_RESULT" if t_fail > 0 else "SKIP_INCOMPATIBLE")
+            rating = rate_perf_score(t_sc, t_status if t_sc is None else "PASS")
+            if t_fail > 0:
+                rating = f"⚠️ 含失败 ({t_fail} 项) · {rating}"
+            if t_sc is not None:
+                scored_tracks.append((float(t_sc), tk))
+            lines.append(f"| {PERF_TRACK_LABELS_ZH[tk]} | {cnt_cell} | {rt_cell} | {sc_cell} | {rating} |")
+
+        if len(scored_tracks) >= 2:
+            scored_tracks.sort(key=lambda x: x[0], reverse=True)
+            best_t = scored_tracks[0]
+            worst_t = scored_tracks[-1]
+            lines.extend([
+                "",
+                f"- **优势赛道**：`{best_t[1]}` (**{best_t[0]:.1f}**)",
+                f"- **相对薄弱赛道**：`{worst_t[1]}` (**{worst_t[0]:.1f}**)",
+            ])
+
+    if public_perf_rows:
+        sec_hdr = (
+            f"#### 公开性能基准逐项明细（共 {len(public_perf_rows)} 项）"
+            if active_tracks
+            else f"### 三、性能基准逐题得分（共 {len(public_perf_rows)} 项 · 单项标杆 `{baseline} = 100.0`，无上限）"
+        )
+        lines.extend([
+            "",
+            sec_hdr,
             "",
             f"| 性能基准 | `{target_core}` 周期 | `{baseline}` 基线周期 | CPI | 周期比 | 单项得分 / 标杆(100) | 评级 | 专项分 (`CoreMark/MHz`) |",
             "| :--- | ---: | ---: | ---: | ---: | ---: | :--- | :---: |",
         ])
         scored_items: list[tuple[float, str]] = []
-        for r in perf_rows:
+        for r in public_perf_rows:
             tr = r.get(target_core) or {}
             br = r.get(baseline) or {}
-            is_h = _is_hidden_row(r, tr)
             name = _public_name(r, tr)
             t_st = tr.get("status", "UNKNOWN")
             t_cyc = f"{tr['cycles']:,}" if tr.get("cycles") is not None else "-"
@@ -327,19 +392,17 @@ def render_scorecard(
                 sc_cell = "-"
             rating = rate_perf_score(item_sc, t_st)
             cm_cell = "-"
-            if not is_h:
-                t_sf = _safe_float_score(tr.get("score"))
-                b_sf = _safe_float_score(br.get("score"))
-                if t_sf is not None or b_sf is not None:
-                    ts = f"{t_sf:.3f}" if t_sf is not None else "-"
-                    bs = f"{b_sf:.3f}" if b_sf is not None else "-"
-                    cm_cell = f"**{ts}** (基线 {bs})"
-            name_lbl = f"`{name}` 🔒" if is_h else f"`{name}`"
+            t_sf = _safe_float_score(tr.get("score"))
+            b_sf = _safe_float_score(br.get("score"))
+            if t_sf is not None or b_sf is not None:
+                ts = f"{t_sf:.3f}" if t_sf is not None else "-"
+                bs = f"{b_sf:.3f}" if b_sf is not None else "-"
+                cm_cell = f"**{ts}** (基线 {bs})"
             lines.append(
-                f"| {name_lbl} | {t_cyc} | {b_cyc} | {t_cpi} | {ratio_s} | {sc_cell} | {rating} | {cm_cell} |"
+                f"| `{name}` | {t_cyc} | {b_cyc} | {t_cpi} | {ratio_s} | {sc_cell} | {rating} | {cm_cell} |"
             )
 
-        if scored_items:
+        if scored_items and not active_tracks:
             scored_items.sort(key=lambda x: x[0], reverse=True)
             best = "、".join(f"`{n}` ({s:.1f})" for s, n in scored_items[:3])
             worst = "、".join(f"`{n}` ({s:.1f})" for s, n in reversed(scored_items[-3:]))
@@ -349,18 +412,19 @@ def render_scorecard(
                 f"- **薄弱 Top 3**：{worst}",
             ])
 
-    # --- 四、功能合规组逐题得分 ---
-    if func_rows:
-        f_pass = sum(1 for r in func_rows if (r.get(target_core) or {}).get("status") == "PASS")
-        f_skip = sum(1 for r in func_rows if (r.get(target_core) or {}).get("status") in ("SKIP_INCOMPATIBLE", "SKIP_FUNC_GATE"))
+    # --- 四、功能合规组逐题得分（仅展示公开功能项；隐藏项不输出单题明细） ---
+    public_func_rows = [r for r in func_rows if not _is_hidden_row(r, r.get(target_core) or {})]
+    if public_func_rows:
+        f_pass = sum(1 for r in public_func_rows if (r.get(target_core) or {}).get("status") == "PASS")
+        f_skip = sum(1 for r in public_func_rows if (r.get(target_core) or {}).get("status") in ("SKIP_INCOMPATIBLE", "SKIP_FUNC_GATE"))
         f_fail_rows = [
-            r for r in func_rows
+            r for r in public_func_rows
             if (r.get(target_core) or {}).get("status") not in ("PASS", "SKIP_INCOMPATIBLE", "SKIP_FUNC_GATE")
         ]
-        f_compat = len(func_rows) - f_skip
+        f_compat = len(public_func_rows) - f_skip
         lines.extend([
             "",
-            f"### 四、功能合规测试（共 {len(func_rows)} 项 · 每项满分 `1/1` · 兼容得分 **{f_pass} / {f_compat}**，跳过 {f_skip} 项）",
+            f"### 四、功能合规测试（共 {len(public_func_rows)} 项 · 每项满分 `1/1` · 兼容得分 **{f_pass} / {f_compat}**，跳过 {f_skip} 项）",
             "",
         ])
         if f_fail_rows:
@@ -369,20 +433,19 @@ def render_scorecard(
                 tr = r.get(target_core) or {}
                 reason = _safe_reason(r, tr)
                 pub_n = _public_name(r, tr)
-                name_lbl = f"`{pub_n}` 🔒" if _is_hidden_row(r, tr) else f"`{pub_n}`"
-                lines.append(f"- ❌ {name_lbl} (`{r['suite']}`): `{tr.get('status')}` — 得分 **`0 / 1`**（原因：`{reason}`）")
+                lines.append(f"- ❌ `{pub_n}` (`{r['suite']}`): `{tr.get('status')}` — 得分 **`0 / 1`**（原因：`{reason}`）")
             lines.append("")
         else:
             lines.append("✅ 所有兼容功能合规用例全部通过（**满分 `100.0 / 100`**）！")
             lines.append("")
 
         lines.extend([
-            f"<details><summary>展开查看全部 {len(func_rows)} 项功能测试逐题得分（每项满分 1/1）</summary>",
+            f"<details><summary>展开查看全部 {len(public_func_rows)} 项功能测试逐题得分（每项满分 1/1）</summary>",
             "",
             f"| 功能用例 | 层级 | 状态 | 单项得分 / 满分 | `{target_core}` 周期 | CPI | 相对 `{baseline}` | 备注 |",
             "| :--- | :---: | :---: | :---: | ---: | ---: | ---: | :--- |",
         ])
-        for r in func_rows:
+        for r in public_func_rows:
             tr = r.get(target_core) or {}
             st = tr.get("status", "UNKNOWN")
             if st == "PASS":
@@ -397,8 +460,7 @@ def render_scorecard(
             rt_s = f"{rt:.2f}x" if rt is not None else "-"
             reason = _safe_reason(r, tr)
             pub_n = _public_name(r, tr)
-            name_lbl = f"`{pub_n}` 🔒" if _is_hidden_row(r, tr) else f"`{pub_n}`"
-            lines.append(f"| {name_lbl} | `{r['suite']}` | `{st}` | {sc_s} | {cyc} | {cpi} | {rt_s} | {reason} |")
+            lines.append(f"| `{pub_n}` | `{r['suite']}` | `{st}` | {sc_s} | {cyc} | {cpi} | {rt_s} | {reason} |")
         lines.extend(["", "</details>"])
 
     # --- 五、场景 A 可信溯源与只读快照归档（可选） ---

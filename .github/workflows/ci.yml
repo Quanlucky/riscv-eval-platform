@@ -415,8 +415,18 @@ jobs:
           core = os.environ["TARGET_CORE"]
           if not re.match(r"^[a-z0-9][a-z0-9_]*$", core):
               raise SystemExit(f"[SECURITY] Invalid core identifier: {core!r}")
-          baseline = "picorv32"
+          suite_file = os.environ.get("SUITE_FILE", "platform/suites/full.yaml").strip()
           repo = Path.cwd().resolve()
+          suites_root = (repo / "platform" / "suites").resolve()
+          if re.match(r"^[a-z0-9][a-z0-9_]*$", suite_file):
+              suite_cand = (suites_root / f"{suite_file}.yaml").resolve()
+          elif re.match(r"^platform/suites/[a-z0-9][a-z0-9_]*\.yaml$", suite_file):
+              suite_cand = (repo / suite_file).resolve()
+          else:
+              raise SystemExit(f"[SECURITY] Invalid suite_file input (must be a built-in public suite): {suite_file!r}")
+          if suite_cand.parent != suites_root or suite_cand.is_symlink() or not suite_cand.is_file():
+              raise SystemExit(f"[SECURITY] Unknown or unsafe suite_file target: {suite_file!r}")
+          baseline = "picorv32"
           yaml_path = repo / "cores" / core / "core.yaml"
           build_sh = repo / "cores" / core / "adapter" / "build_sim.sh"
 
