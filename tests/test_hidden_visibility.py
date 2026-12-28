@@ -626,6 +626,219 @@ class TestHiddenVisibilityAntiCheat(unittest.TestCase):
             self.assertNotIn("secret_bench_alpha", html_s)
             self.assertNotIn("secret_bench_beta", html_s)
 
+    def test_hidden_coremark_embench_aggregation_and_disqualified_isolation(self) -> None:
+        cfg_base = runner.load_core_config("picorv32")
+        cfg_good = _make_ref_core_cfg("good_core")
+        cfg_broken = _make_ref_core_cfg("broken_core")
+
+        # 构造 1 项公开功能 + 27 项隐藏性能（coremark_o2 + 20 项 Embench + 6 项 riscv_benchmarks/micro）
+        embench_list = [
+            "aha_mont64", "crc32", "depthconv", "edn", "huffbench",
+            "matmult_int", "md5sum", "nettle_aes", "nettle_sha256", "nsichneu",
+            "picojpeg", "qrduino", "sglib_combined", "slre", "statemate",
+            "tarfind", "ud", "cubic", "minver", "nbody",
+        ]
+        other_perf = ["median", "qsort", "rsort", "towers", "vvadd", "mem_stride"]
+
+        def _make_suite(
+            cm_cyc: int,
+            cm_score: str,
+            emb_cyc: int,
+            oth_cyc: int,
+            *,
+            fail_all_but_first_emb: bool = False,
+        ) -> list[runner.TestResult]:
+            out = [
+                runner.TestResult(
+                    name="rv32ui_add",
+                    suite="isa",
+                    rel_dir="bench/riscv_tests/rv32ui_add",
+                    status=runner.ST_PASS,
+                    cycles=200,
+                    instret=100,
+                    cpi=2.0,
+                    visibility="public",
+                ),
+                runner.TestResult(
+                    name="coremark_o2",
+                    suite="bench",
+                    rel_dir="<hidden>/coremark_o2",
+                    status=runner.ST_FAIL_WRONG if fail_all_but_first_emb else runner.ST_PASS,
+                    cycles=None if fail_all_but_first_emb else cm_cyc,
+                    instret=None if fail_all_but_first_emb else 5000,
+                    cpi=None if fail_all_but_first_emb else round(cm_cyc / 5000, 3),
+                    text_bytes=10000,
+                    score=None if fail_all_but_first_emb else cm_score,
+                    visibility="hidden",
+                ),
+            ]
+            for idx, ename in enumerate(embench_list):
+                ok = (not fail_all_but_first_emb) or (idx == 0)
+                out.append(
+                    runner.TestResult(
+                        name=ename,
+                        suite="bench",
+                        rel_dir=f"<hidden>/{ename}",
+                        status=runner.ST_PASS if ok else runner.ST_FAIL_WRONG,
+                        cycles=emb_cyc if ok else None,
+                        instret=1000 if ok else None,
+                        cpi=round(emb_cyc / 1000, 3) if ok else None,
+                        text_bytes=4000,
+                        visibility="hidden",
+                    )
+                )
+            for oname in other_perf:
+                out.append(
+                    runner.TestResult(
+                        name=oname,
+                        suite="bench",
+                        rel_dir=f"<hidden>/{oname}",
+                        status=runner.ST_FAIL_WRONG if fail_all_but_first_emb else runner.ST_PASS,
+                        cycles=None if fail_all_but_first_emb else oth_cyc,
+                        instret=None if fail_all_but_first_emb else 1000,
+                        cpi=None if fail_all_but_first_emb else round(oth_cyc / 1000, 3),
+                        text_bytes=3000,
+                        visibility="hidden",
+                    )
+                )
+            return out
+
+        # base: cm=10000 (score 1.0), emb=2000, oth=2000
+        res_base = _make_suite(10000, "1.000", 2000, 2000)
+        # good_core: cm=10000 (score 2.5, 1.0x), emb=1000 (2.0x -> embench_perf_score 200.0!), oth=2000 (1.0x)
+        res_good = _make_suite(10000, "2.500", 1000, 2000)
+        # broken_core: 仅过 1 题 aha_mont64 (500 cycles, 4x faster)，其余 26 项全挂 -> DISQUALIFIED
+        res_broken = _make_suite(10000, "9.999", 500, 2000, fail_all_but_first_emb=True)
+
+        md, cmp_json = runner.build_comparison_report(
+            [cfg_base, cfg_good, cfg_broken], [res_base, res_good, res_broken]
+        )
+        lb_map = {e["core"]: e for e in cmp_json["leaderboard"]}
+
+        # 1) 单题 rows 中隐藏题目仍保持严格盲测脱敏（name=hidden_perf_XX 且 score=None），严禁暴露 coremark_o2 / embench 题名
+        dumped_rows = json.dumps(cmp_json["rows"], ensure_ascii=False)
+        for real_n in ("coremark_o2", "aha_mont64", "crc32", "median", "mem_stride"):
+            self.assertNotIn(real_n, dumped_rows)
+            self.assertNotIn(real_n, md)
+        for row in cmp_json["rows"]:
+            if row.get("visibility") == "hidden":
+                self.assertTrue(row["name"].startswith("hidden_perf_"))
+                for cn in ("picorv32", "good_core", "broken_core"):
+                    self.assertIsNone(row[cn]["score"])
+
+        # 2) 聚合总榜正常保留 coremark_o2 数值，且 embench_perf_score 仅计入 20 项 Embench（不混入 coremark 或 riscv_benchmarks）
+        self.assertAlmostEqual(lb_map["picorv32"]["coremark_o2"], 1.0, places=3)
+        self.assertAlmostEqual(lb_map["good_core"]["coremark_o2"], 2.5, places=3)
+        self.assertIsNone(lb_map["broken_core"]["coremark_o2"])
+        self.assertAlmostEqual(lb_map["good_core"]["embench_perf_score"], 200.0, places=1)
+
+        # 3) DISQUALIFIED 故障核绝不坍缩正常核的 27 题共同性能交集，且故障核自身性能分按 1/27 覆盖率折算惩罚
+        self.assertEqual(lb_map["good_core"]["perf_common_count"], 27)
+        self.assertEqual(lb_map["picorv32"]["perf_common_count"], 27)
+        self.assertEqual(lb_map["broken_core"]["certification"], runner.CERT_DISQUALIFIED)
+        # broken_core 在唯一通过项上 4.0x (400分)，折算 1/27 -> 约 14.8 分，绝不能刷到 400 分
+        self.assertAlmostEqual(lb_map["broken_core"]["perf_score"], round(400.0 / 27.0, 1), places=1)
+
+    def test_rerun_failed_validates_core_yaml_boundary_and_maps_hidden_alias(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory(prefix="rerun_hid_ut_") as td:
+            td_p = Path(td)
+            # 1) 越界 core_yaml 必须被 --rerun-failed 直接拦截
+            evil_json = td_p / "evil_results.json"
+            evil_json.write_text(
+                json.dumps({
+                    "core": "picorv32",
+                    "core_yaml": "../outside_evil.yaml",
+                    "results": [
+                        {"name": "m_edge", "suite": "custom", "rel_dir": "bench/custom/m_edge", "status": "FAIL_WRONG_RESULT", "visibility": "public"},
+                    ],
+                }),
+                encoding="utf-8",
+            )
+            rc_evil = runner.main(["--rerun-failed", str(evil_json), "--no-html"])
+            self.assertEqual(rc_evil, 1)
+
+            # 2) 含 hidden_perf_01 失败的 results.json + --extra-bench-dir 反向映射重跑并原地覆盖合并
+            priv_dir = td_p / "priv_bench"
+            for tname in ("alpha_perf", "beta_perf"):
+                d = priv_dir / tname
+                d.mkdir(parents=True)
+                (d / "test.yaml").write_text(
+                    f"schema_version: 1\nname: {tname}\nsuite: bench\nvisibility: hidden\n"
+                    "description: hidden perf\nisa:\n  march: rv32i\n  mabi: ilp32\n  requires: [I]\n"
+                    "build:\n  opt: O2\nrun:\n  max_cycles: 50000\n"
+                    "check:\n  mode: uart_regex\n  pass_regex: '^RESULT: PASS$'\n",
+                    encoding="utf-8",
+                )
+
+            res_json = td_p / "results.json"
+            res_json.write_text(
+                json.dumps({
+                    "core": "picorv32",
+                    "core_yaml": "cores/picorv32/core.yaml",
+                    "results": [
+                        {
+                            "name": "hidden_perf_01",
+                            "suite": "bench",
+                            "rel_dir": "<hidden>/hidden_perf_01",
+                            "status": "FAIL_WRONG_RESULT",
+                            "reason": "hidden test failed (details redacted)",
+                            "visibility": "hidden",
+                        },
+                        {
+                            "name": "hidden_perf_02",
+                            "suite": "bench",
+                            "rel_dir": "<hidden>/hidden_perf_02",
+                            "status": "PASS",
+                            "cycles": 1000,
+                            "visibility": "hidden",
+                        },
+                    ],
+                }),
+                encoding="utf-8",
+            )
+
+            seen_task_names: list[str] = []
+
+            def fake_run_single(core_cfg, tasks, schema_errs, *args, **kwargs):
+                seen_task_names.extend(doc["name"] for _, doc in tasks)
+                return (
+                    [
+                        runner.TestResult(
+                            name=doc["name"],
+                            suite=doc["suite"],
+                            rel_dir=f"<hidden>/{doc['name']}",
+                            status=runner.ST_PASS,
+                            cycles=900,
+                            visibility="hidden",
+                        )
+                        for _, doc in tasks
+                    ],
+                    0.5,
+                    None,
+                )
+
+            with mock.patch.object(runner, "run_single_core", side_effect=fake_run_single):
+                rc_ok = runner.main([
+                    "--rerun-failed",
+                    str(res_json),
+                    "--extra-bench-dir",
+                    str(priv_dir),
+                    "--out-root",
+                    str(td_p / "out"),
+                    "--no-html",
+                    "--no-history",
+                ])
+            self.assertEqual(rc_ok, 0)
+            self.assertEqual(seen_task_names, ["alpha_perf"])
+            merged_doc = json.loads(res_json.read_text(encoding="utf-8"))
+            self.assertEqual(len(merged_doc["results"]), 2)
+            by_name = {r["name"]: r for r in merged_doc["results"]}
+            self.assertEqual(by_name["hidden_perf_01"]["status"], "PASS")
+            self.assertEqual(by_name["hidden_perf_01"]["cycles"], 900)
+            self.assertNotIn("alpha_perf", res_json.read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()

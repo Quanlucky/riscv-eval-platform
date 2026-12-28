@@ -531,16 +531,20 @@ int main(void) {
   print_probe_ext("F", a0 == 0x3F800000u, "fmv.w.x");
 
 #elif defined(PROBE_TARGET_PRIV_M)
-  // 写入 mtvec 读取校验（无 M-mode 核会触发非法指令 trap）
+  // 写入非零 256B 对齐测试向量到 mtvec 并读回核验后恢复原值，
+  // 防止将 CSR 当作 NOP 且恒返回 0 的无特权核误判为支持 M-mode
   uint32_t old = 0, readback = 0;
+  const uint32_t test_vec = 0x00100100u;
   asm volatile(
       ".option push\n.option norvc\n"
       "csrr %0, mtvec\n"
-      "csrw mtvec, %0\n"
+      "csrw mtvec, %2\n"
       "csrr %1, mtvec\n"
+      "csrw mtvec, %0\n"
       ".option pop\n"
-      : "=&r"(old), "=&r"(readback));
-  print_probe_priv("M", readback == old, "mtvec_rw");
+      : "=&r"(old), "=&r"(readback)
+      : "r"(test_vec));
+  print_probe_priv("M", (readback & ~3u) == test_vec, "mtvec_rw");
 #endif
 
   puts("RESULT: PASS\n");

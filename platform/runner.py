@@ -1192,8 +1192,11 @@ def parse_log_metrics(
     pass_rx = chk.get("pass_regex")
     if fail_rx and re.search(fail_rx, text, flags):
         m_fail = re.search(fail_rx, text, flags)
-        snippet = m_fail.group(0).strip() if m_fail else "fail_regex matched"
-        return ST_FAIL_WRONG, snippet, cycles, instret, score
+        raw_snippet = m_fail.group(0) if m_fail else "fail_regex matched"
+        snippet = re.sub(r"[\x00-\x1f\x7f]+", " ", raw_snippet).strip()
+        if len(snippet) > 160:
+            snippet = snippet[:157] + "..."
+        return ST_FAIL_WRONG, snippet or "fail_regex matched", cycles, instret, score
     if pass_rx and re.search(pass_rx, text, flags):
         return ST_PASS, "", cycles, instret, score
     return ST_FAIL_SIM, "no pass/fail match in UART log", cycles, instret, score
@@ -2001,6 +2004,50 @@ def _geomean(vals: list[float]) -> float | None:
     return math.exp(sum(math.log(x) for x in pos) / len(pos))
 
 
+EMBENCH_IOT_BENCHMARKS = frozenset({
+    "aha-mont64", "aha_mont64",
+    "crc32",
+    "cubic",
+    "depthconv",
+    "edn",
+    "huffbench",
+    "matmult-int", "matmult_int",
+    "md5sum",
+    "minver",
+    "nbody",
+    "nettle-aes", "nettle_aes",
+    "nettle-sha256", "nettle_sha256",
+    "nsichneu",
+    "picojpeg",
+    "primecount",
+    "qrduino",
+    "sglib-combined", "sglib_combined",
+    "slre",
+    "st",
+    "statemate",
+    "tarfind",
+    "ud",
+    "wikisort",
+})
+NON_EMBENCH_PERF_BENCHMARKS = frozenset({
+    "median", "qsort", "rsort", "towers", "vvadd", "dhrystone",
+    "mm", "mt-matmul", "mt-vvadd", "multiply", "pmp", "spmv",
+    "binary_search", "fir_2d", "mem_stride", "pointer_chase",
+})
+
+
+def _is_embench_benchmark(r: TestResult) -> bool:
+    if r.suite != "bench":
+        return False
+    low_name = r.name.lower()
+    low_dir = r.rel_dir.lower()
+    if low_name.startswith("coremark") or "coremark" in low_dir:
+        return False
+    if low_name in NON_EMBENCH_PERF_BENCHMARKS or "riscv_benchmarks" in low_dir or "perf_micro" in low_dir:
+        return False
+    return low_name in EMBENCH_IOT_BENCHMARKS or "embench" in low_dir or low_name.startswith("embench")
+
+
 def build_comparison_report(
     cfgs: list[CoreConfig],
     all_res: list[list[TestResult]],
@@ -2008,10 +2055,34 @@ def build_comparison_report(
     gate_infos: list[dict] | None = None,
     sandbox_cfg: SandboxConfig | None = None,
 ) -> tuple[str, dict]:
+    raw_all_res = all_res
     shared_alias_map = build_hidden_alias_map(
-        [(r.name, r.suite, r.visibility) for res in all_res for r in res]
+        [(r.name, r.suite, r.visibility) for res in raw_all_res for r in res]
     )
-    all_res = [sanitize_results_for_output(res, alias_map=shared_alias_map) for res in all_res]
+    # 在隐藏集盲测匿名化前提取核级聚合 CoreMark 得分与真实 Embench-IoT 列表（单题明细 rows 仍严格盲测脱敏）
+    coremark_agg: dict[str, dict[str, float | None]] = {}
+    for cfg, raw_res in zip(cfgs, raw_all_res):
+        raw_map = {r.name: r for r in raw_res}
+        cm2_val: float | None = None
+        cm3_val: float | None = None
+        for cm_key in ("coremark_o2", "coremark_o3"):
+            rr = raw_map.get(cm_key)
+            if rr is not None and rr.status == ST_PASS and rr.score is not None:
+                v_str = validate_score_value(rr.score)
+                if v_str is not None:
+                    if cm_key == "coremark_o2":
+                        cm2_val = float(v_str)
+                    else:
+                        cm3_val = float(v_str)
+        coremark_agg[cfg.name] = {"coremark_o2": cm2_val, "coremark_o3": cm3_val}
+
+    raw_embench_names = [
+        shared_alias_map.get(r.name, r.name)
+        for r in raw_all_res[0]
+        if _is_embench_benchmark(r)
+    ]
+
+    all_res = [sanitize_results_for_output(res, alias_map=shared_alias_map) for res in raw_all_res]
     if gate_infos is not None:
         gate_infos = [_sanitize_gate_info(g, shared_alias_map) for g in gate_infos]
     base_cfg = cfgs[0]
@@ -2160,10 +2231,7 @@ def build_comparison_report(
         for sk in ("isa", "custom", "bench")
     }
     bench_names = [r.name for r in all_res[0] if r.suite == "bench"]
-    embench_names = [
-        r.name for r in all_res[0]
-        if r.suite == "bench" and not r.name.startswith("coremark")
-    ]
+    embench_names = raw_embench_names
     instret_checks: list[dict] = []
     for cfg, m in zip(cfgs[1:], maps[1:]):
         exact_cnt = 0
@@ -2279,30 +2347,49 @@ def build_comparison_report(
                         sub_cpis[c.name].append(r.cpi)
                     sub_ratios[c.name].append(1.0 if c.name == sub_base.name else (r.cycles / bcyc))
 
-        # 严格性能组共同 PASS 交集（仅 CoreMark + Embench-IoT；排除被 --gate-func 拦停未跑性能的核，避免清零正常核交集）
+        # 严格性能组共同 PASS 交集（优先仅对非 DISQUALIFIED 正式资格核与基线核求交集，
+        # 防止仅过 1 题的 DISQUALIFIED 故障核把全榜正常核的交集坍缩为 1 题）
         perf_order = [n for n in order if sub_maps[0][n].suite in PERF_SUITES]
         perf_active = [
             idx for idx, m in enumerate(sub_maps)
             if any(m[n].status == ST_PASS and m[n].cycles for n in perf_order)
         ]
-        perf_base_idx = 0 if 0 in perf_active else (perf_active[0] if perf_active else 0)
+        perf_eligible_active = [
+            idx for idx in perf_active
+            if idx == 0 or cert_map[sub_cfgs[idx].name]["eligible_for_rank"]
+        ]
+        perf_common_pool = perf_eligible_active if perf_eligible_active else perf_active
+        perf_base_idx = 0 if 0 in perf_common_pool else (perf_common_pool[0] if perf_common_pool else 0)
         perf_base_cfg = sub_cfgs[perf_base_idx]
         perf_base_map = sub_maps[perf_base_idx]
 
         sub_perf_common: list[str] = []
         sub_perf_ratios: dict[str, list[float]] = {c.name: [] for c in sub_cfgs}
         sub_perf_cpis: dict[str, list[float]] = {c.name: [] for c in sub_cfgs}
-        if perf_order and perf_active:
+        if perf_order and perf_common_pool:
             for name in perf_order:
-                if all(sub_maps[idx][name].status == ST_PASS and sub_maps[idx][name].cycles for idx in perf_active):
+                if all(sub_maps[idx][name].status == ST_PASS and sub_maps[idx][name].cycles for idx in perf_common_pool):
                     sub_perf_common.append(name)
                     bcyc = perf_base_map[name].cycles or 1
-                    for idx in perf_active:
+                    for idx in perf_common_pool:
                         c = sub_cfgs[idx]
                         r = sub_maps[idx][name]
                         if r.cpi is not None:
                             sub_perf_cpis[c.name].append(r.cpi)
                         sub_perf_ratios[c.name].append(1.0 if c.name == perf_base_cfg.name else (r.cycles / bcyc))
+
+        # 对未进入 perf_common_pool 的 DISQUALIFIED 核，采用与基线核配对的共同性能 PASS 几何平均（后续叠加覆盖率折算）
+        for idx in perf_active:
+            if idx in perf_common_pool:
+                continue
+            c = sub_cfgs[idx]
+            m = sub_maps[idx]
+            for name in perf_order:
+                r0, r1 = perf_base_map[name], m[name]
+                if r0.status == ST_PASS and r1.status == ST_PASS and r0.cycles and r1.cycles:
+                    if r1.cpi is not None:
+                        sub_perf_cpis[c.name].append(r1.cpi)
+                    sub_perf_ratios[c.name].append(r1.cycles / r0.cycles)
 
         perf_basis = "perf_bench" if sub_perf_common else "all_common_fallback"
         sub_has_hidden = any(sub_maps[0][n].visibility == VIS_HIDDEN for n in order)
@@ -2324,19 +2411,32 @@ def build_comparison_report(
                 i for i, m in enumerate(sub_maps)
                 if any(m[n].status == ST_PASS and m[n].cycles for n in v_perf_order)
             ]
-            v_pbase_idx = 0 if 0 in v_perf_active else (v_perf_active[0] if v_perf_active else 0)
+            v_perf_eligible = [
+                i for i in v_perf_active
+                if i == 0 or cert_map[sub_cfgs[i].name]["eligible_for_rank"]
+            ]
+            v_perf_pool = v_perf_eligible if v_perf_eligible else v_perf_active
+            v_pbase_idx = 0 if 0 in v_perf_pool else (v_perf_pool[0] if v_perf_pool else 0)
             v_pbase_cfg = sub_cfgs[v_pbase_idx]
             v_pbase_map = sub_maps[v_pbase_idx]
             v_perf_common: list[str] = []
             v_perf_ratios: dict[str, list[float]] = {c.name: [] for c in sub_cfgs}
-            if v_perf_order and v_perf_active:
+            if v_perf_order and v_perf_pool:
                 for n in v_perf_order:
-                    if all(sub_maps[i][n].status == ST_PASS and sub_maps[i][n].cycles for i in v_perf_active):
+                    if all(sub_maps[i][n].status == ST_PASS and sub_maps[i][n].cycles for i in v_perf_pool):
                         v_perf_common.append(n)
                         bcyc = v_pbase_map[n].cycles or 1
-                        for i in v_perf_active:
+                        for i in v_perf_pool:
                             cname = sub_cfgs[i].name
                             v_perf_ratios[cname].append(1.0 if cname == v_pbase_cfg.name else (sub_maps[i][n].cycles / bcyc))
+                for i in v_perf_active:
+                    if i in v_perf_pool:
+                        continue
+                    cname = sub_cfgs[i].name
+                    for n in v_perf_order:
+                        r0, r1 = v_pbase_map[n], sub_maps[i][n]
+                        if r0.status == ST_PASS and r1.status == ST_PASS and r0.cycles and r1.cycles:
+                            v_perf_ratios[cname].append(r1.cycles / r0.cycles)
             out_map: dict[str, dict] = {}
             for i, (c, m) in enumerate(zip(sub_cfgs, sub_maps)):
                 cname = c.name
@@ -2446,7 +2546,14 @@ def build_comparison_report(
                     else avg_cpi[cn]
                 )
 
-            perf_score = round(100.0 / active_gm, 1) if (active_gm and active_gm > 0) else 0.0
+            perf_denom = cert["perf_total"] - cert["perf_skip"] - cert["perf_gated"]
+            if active_gm and active_gm > 0:
+                raw_perf_score = 100.0 / active_gm
+                if perf_basis == "perf_bench" and perf_denom > 0 and cert["perf_pass"] < perf_denom:
+                    raw_perf_score *= cert["perf_pass"] / perf_denom
+                perf_score = round(raw_perf_score, 1)
+            else:
+                perf_score = 0.0
 
             emb_ratios = []
             for en in embench_names:
@@ -2469,8 +2576,8 @@ def build_comparison_report(
             else:
                 code_density_score = 0.0
 
-            cm2 = float(m["coremark_o2"].score) if ("coremark_o2" in m and m["coremark_o2"].score) else None
-            cm3 = float(m["coremark_o3"].score) if ("coremark_o3" in m and m["coremark_o3"].score) else None
+            cm2 = coremark_agg.get(cn, {}).get("coremark_o2")
+            cm3 = coremark_agg.get(cn, {}).get("coremark_o3")
             composite = round(0.65 * perf_score + 0.25 * compliance_score + 0.10 * code_density_score, 1)
 
             entries.append({
@@ -3115,7 +3222,7 @@ def print_terminal_comparison(
             )
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="RISC-V 评测平台多核批量调度、6 态汇总与横向对比引擎")
     ap.add_argument("--bench-dir", type=Path, default=REPO_ROOT / "bench", help="主仓公开测试根目录（默认 bench/）")
     ap.add_argument(
@@ -3312,7 +3419,7 @@ def main() -> int:
         default=64,
         help="Docker 沙箱 /tmp tmpfs 容量上限 MB（默认 64）",
     )
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
 
     sandbox_cfg = SandboxConfig(
         mode=args.sandbox,
@@ -3611,6 +3718,12 @@ def main() -> int:
         eff_core_yaml = args.core_yaml
         if eff_core_yaml is None and isinstance(prev_data.get("core_yaml"), str):
             cand_cy = (REPO_ROOT / prev_data["core_yaml"]).resolve()
+            if not cand_cy.is_relative_to(CORES_DIR.resolve()):
+                print(
+                    f"[ERROR] 安全红线：results.json 中的 core_yaml 路径越出 cores/ 目录: {prev_data['core_yaml']!r}",
+                    file=sys.stderr,
+                )
+                return 1
             if cand_cy.is_file():
                 eff_core_yaml = cand_cy
         eff_core_isa = args.core_isa
@@ -3662,6 +3775,10 @@ def main() -> int:
             f"{', '.join(rerun_targets)}（保留原有 {kept_cnt} 项 PASS/SKIP 结果）"
         )
         task_map = {doc["name"]: (yp, doc) for yp, doc in all_valid_tasks}
+        all_alias_map = build_hidden_alias_map(
+            [(doc["name"], doc["suite"], str(doc.get("visibility") or VIS_PUBLIC)) for _, doc in all_valid_tasks]
+        )
+        alias_to_real = {alias: real for real, alias in all_alias_map.items()}
         schema_err_map = {r.name: r for r in all_schema_errors}
         rerun_tasks: list[tuple[Path, dict]] = []
         rerun_schema_errs: list[TestResult] = []
@@ -3669,6 +3786,8 @@ def main() -> int:
         for tn in rerun_targets:
             if tn in task_map:
                 rerun_tasks.append(task_map[tn])
+            elif tn in alias_to_real and alias_to_real[tn] in task_map:
+                rerun_tasks.append(task_map[alias_to_real[tn]])
             elif tn in schema_err_map:
                 rerun_schema_errs.append(schema_err_map[tn])
             else:
@@ -3731,12 +3850,16 @@ def main() -> int:
         )
         print_terminal_summary(core_cfg, rerun_res, rerun_wall, gate_info=rerun_gate)
 
+        sanitized_rerun_res = [
+            sanitize_result_for_output(nr, alias_name=all_alias_map.get(nr.name))
+            for nr in rerun_res
+        ]
         merged_map = {r.name: r for r in prev_results}
-        for nr in rerun_res:
+        for nr in sanitized_rerun_res:
             merged_map[nr.name] = nr
         merged_results = sorted(merged_map.values(), key=lambda r: (SUITE_ORDER.get(r.suite, 99), r.name))
 
-        recovered = [nr.name for nr in rerun_res if nr.status in (ST_PASS, ST_SKIP)]
+        recovered = [nr.name for nr in sanitized_rerun_res if nr.status in (ST_PASS, ST_SKIP)]
         still_bad = [r.name for r in merged_results if r.status in (*FAIL_STATES, ST_SKIP_GATED)]
         prev_wall = float(prev_data.get("total_wall_s") or 0.0)
         rerun_summary = {

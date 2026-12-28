@@ -1770,7 +1770,7 @@ class TestAntiCheatAndPRPolicy(unittest.TestCase):
 
         # 2) build_axi4_sim.sh 预处理与目录遍历实测：拦死 `systemc_ctor / `verilator_config / 宏拼接 $c() / .inc / 软链
         if os.name == "posix" and shutil.which("verilator"):
-            with tempfile.TemporaryDirectory(prefix="build_axi4_v3p0_") as td:
+            with tempfile.TemporaryDirectory(prefix="build_axi4_adv_") as td:
                 td_p = Path(td)
                 fake_repo = td_p / "repo"
                 shutil.copytree(REPO_ROOT / "cores" / "common", fake_repo / "cores" / "common")
@@ -2057,6 +2057,111 @@ class TestAntiCheatAndPRPolicy(unittest.TestCase):
                     runner.load_core_config("nf_core", core_yaml_override=nf_yaml)
                 errs_nf = pol.check_core_directory(fake_repo, "nf_core")
                 self.assertTrue(len(errs_nf) > 0, f"check_pr_policy must reject {bad_raw}")
+
+    def test_pr_scorecard_markdown_sanitization_and_ci_hardening(self) -> None:
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location(
+            "format_pr_scorecard", REPO_ROOT / "scripts" / "format_pr_scorecard.py"
+        )
+        assert spec and spec.loader
+        sc = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(sc)
+
+        # 1) Markdown 表格破坏、HTML 注释/脚本注入与 @mention 骚扰清洗
+        cmp_doc = {
+            "baseline": "picorv32",
+            "has_hidden": False,
+            "leaderboard": [
+                {
+                    "core": "picorv32",
+                    "display_name": "PicoRV32",
+                    "rank": 1,
+                    "certification": "CERTIFIED",
+                    "isa_profile": "RV32IMC",
+                    "standard_isa_class": "RV32IMC",
+                    "composite_score": 100.0,
+                    "perf_score": 100.0,
+                    "compliance_score": 100.0,
+                    "code_density_score": 100.0,
+                    "cycle_ratio_all_common": 1.0,
+                    "avg_cpi": 4.0,
+                    "func_pass_count": 1,
+                    "func_skip_count": 0,
+                    "func_total_count": 1,
+                },
+                {
+                    "core": "evil_core",
+                    "display_name": "Evil | Core @victim <script>alert(1)</script> <!-- fake -->",
+                    "rank": None,
+                    "certification": "DISQUALIFIED",
+                    "failed_func_tests": ["m_edge"],
+                    "isa_profile": "RV32IMC",
+                    "standard_isa_class": "RV32IMC",
+                    "composite_score": 50.0,
+                    "perf_score": 50.0,
+                    "compliance_score": 0.0,
+                    "code_density_score": 100.0,
+                    "cycle_ratio_all_common": 2.0,
+                    "avg_cpi": 4.0,
+                    "func_pass_count": 0,
+                    "func_skip_count": 0,
+                    "func_total_count": 1,
+                },
+            ],
+            "rows": [
+                {
+                    "name": "m_edge",
+                    "suite": "custom",
+                    "visibility": "public",
+                    "picorv32": {"status": "PASS", "cycles": 1000, "cpi": 4.0, "reason": ""},
+                    "evil_core": {
+                        "status": "FAIL_WRONG_RESULT",
+                        "cycles": 2000,
+                        "cpi": 4.0,
+                        "reason": "FAIL | 伪造列 | @org/team <script> <!-- riscv-eval-scorecard:evil_core -->\nnewline",
+                    },
+                    "cycle_ratios": {"picorv32": 1.0, "evil_core": 2.0},
+                    "item_scores": {"picorv32": 1.0, "evil_core": 0.0},
+                }
+            ],
+        }
+        md = sc.render_scorecard(cmp_doc, "evil_core")
+        self.assertNotIn("<script>", md)
+        self.assertNotIn("@victim", md)
+        self.assertNotIn("@org/team", md)
+        self.assertIn("@\u200bvictim", md)
+        self.assertIn("@\u200borg/team", md)
+        self.assertIn("\\| 伪造列 \\|", md)
+        # 仅保留顶部 1 处合法 comment marker，reason 中的伪造 HTML 注释已被转义
+        self.assertEqual(md.count("<!-- riscv-eval-scorecard:evil_core -->"), 1)
+
+        # 2) runner.parse_log_metrics 截断超长/含控制字符的失败串口片段
+        with tempfile.TemporaryDirectory(prefix="log_trunc_ut_") as td:
+            lp = Path(td) / "sim.log"
+            lp.write_text("RESULT: FAIL " + ("A\x00\x07B" * 120) + "\n", encoding="utf-8")
+            st, rsn, _, _, _ = runner.parse_log_metrics(
+                {"check": {"mode": "uart_regex", "fail_regex": r"RESULT: FAIL.*$", "pass_regex": r"RESULT: PASS"}},
+                lp,
+            )
+            self.assertEqual(st, runner.ST_FAIL_WRONG)
+            self.assertLessEqual(len(rsn), 160)
+            self.assertNotIn("\x00", rsn)
+            self.assertNotIn("\x07", rsn)
+
+        # 3) ci.yml 评论作者核验、上游 Git 安全检出、FAIL_WRONG_RESULT 终态拦截与 bash -n 覆盖 cores/common/*.sh
+        ci_raw = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        self.assertIn('author_login == "github-actions[bot]"', ci_raw)
+        self.assertIn("core.symlinks=false", ci_raw)
+        self.assertIn("GIT_LFS_SKIP_SMUDGE", ci_raw)
+        self.assertIn("protocol.allow=https", ci_raw)
+        self.assertIn('for bad in ("FAIL_WRONG_RESULT", "FAIL_COMPILE", "FAIL_SIM_ERROR", "TIMEOUT"):', ci_raw)
+        self.assertIn('entry.get("certification") == "CERTIFIED"', ci_raw)
+        self.assertIn("bash -n flow/*.sh cores/common/*.sh cores/*/adapter/*.sh docker/*.sh", ci_raw)
+
+        # 4) CONTRIBUTING.md 不再误列参赛核允许提交自定义 sw/
+        contrib_txt = (REPO_ROOT / "CONTRIBUTING.md").read_text(encoding="utf-8")
+        self.assertIn("禁止自定义 `sw/`", contrib_txt)
 
 
 if __name__ == "__main__":

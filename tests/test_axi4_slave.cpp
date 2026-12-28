@@ -78,7 +78,36 @@ static void test_axi4_lite_and_mmio() {
   in.arvalid = 0;
   assert(axi.tick(in, ++cyc));
 
-  // 3) AW+W 同拍写 UART ('A') 与 HALT (1)
+  // 3) wstrb == 0 的空选通写 MMIO (UART / HALT) 必须被忽略（不误输出、不误停机）
+  in = Axi4MasterSignals{};
+  in.awvalid = 1;
+  in.awid    = 4;
+  in.awaddr  = kSimCtrlOut;
+  in.wvalid  = 1;
+  in.wdata   = static_cast<uint32_t>('Z');
+  in.wstrb   = 0x0;
+  in.wlast   = 1;
+  in.bready  = 1;
+  assert(axi.tick(in, ++cyc));
+  assert(axi.outputs().bvalid == 1);
+  in.awvalid = 0;
+  in.wvalid  = 0;
+  assert(axi.tick(in, ++cyc));
+
+  in.awvalid = 1;
+  in.awaddr  = kSimCtrlHalt;
+  in.wvalid  = 1;
+  in.wdata   = 1;
+  in.wstrb   = 0x0;
+  in.wlast   = 1;
+  in.bready  = 1;
+  assert(axi.tick(in, ++cyc));
+  assert(!bus.halted());
+  in.awvalid = 0;
+  in.wvalid  = 0;
+  assert(axi.tick(in, ++cyc));
+
+  // 4) AW+W 同拍有效写 UART ('A') 与 HALT (1)
   in = Axi4MasterSignals{};
   in.awvalid = 1;
   in.awid    = 5;
@@ -107,6 +136,11 @@ static void test_axi4_lite_and_mmio() {
   assert(axi.tick(in, ++cyc));
   assert(bus.halted());
   bus.close_uart();
+  {
+    std::ifstream ulog(cfg.log_path);
+    std::string ucontent((std::istreambuf_iterator<char>(ulog)), std::istreambuf_iterator<char>());
+    assert(ucontent == "A");
+  }
   std::cout << "[ OK ] test_axi4_lite_and_mmio\n";
 }
 
