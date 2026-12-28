@@ -33,6 +33,8 @@ import concurrent.futures
 import contextlib
 import csv
 import datetime
+import hashlib
+import hmac
 import json
 import math
 import os
@@ -368,6 +370,15 @@ class SuiteConfig:
 VIS_PUBLIC = "public"
 VIS_HIDDEN = "hidden"
 
+PERF_TRACK_ORDER = ("compute", "control", "memory", "composite")
+PERF_TRACK_LABELS_ZH = {
+    "compute": "计算赛道 (Compute)",
+    "control": "控制流赛道 (Control)",
+    "memory": "访存赛道 (Memory)",
+    "composite": "综合赛道 (Composite)",
+}
+VALID_PERF_TRACKS = frozenset(PERF_TRACK_ORDER)
+
 STANDARD_MEMORY_MAP = {
     "ram_base": 0x00100000,
     "ram_size": 0x00100000,
@@ -377,7 +388,7 @@ STANDARD_MEMORY_MAP = {
     "timer_base": 0x00030000,
 }
 
-HIDDEN_ALIAS_RE = re.compile(r"^hidden_(?:perf|func)_\d{2,}$")
+HIDDEN_ALIAS_RE = re.compile(r"^hidden_(?:perf|func)_(?:\d{2,}|[0-9a-f]{8})$")
 SCORE_DECIMAL_RE = re.compile(r"^\d+(?:\.\d{1,6})?$")
 SCORE_MAX_VALUE = 1_000_000.0
 
@@ -409,8 +420,18 @@ def validate_score_value(raw: str | float | int | None) -> str | None:
     return norm or "0"
 
 
-def build_hidden_alias_map(items: list[tuple[str, str, str]]) -> dict[str, str]:
-    """为所有 visibility == 'hidden' 的测试项分配确定性、幂等的盲测代号（hidden_perf_01 / hidden_func_01）。"""
+def build_hidden_alias_map(
+    items: list[tuple[str, str, str]],
+    *,
+    salt: str | None = None,
+) -> dict[str, str]:
+    """为所有 visibility == 'hidden' 的测试项分配确定性、幂等的盲测代号。
+
+    当配置了私密盐（参数 salt 或环境变量 HIDDEN_ALIAS_SALT）时，使用截断 HMAC-SHA256
+    （hidden_perf_<8位hex> / hidden_func_<8位hex>），消除字母序逆推并在增删题目时保持已有代号绝不顺移；
+    未配置盐时退回本地开发调试用的顺序代号 hidden_perf_01 / hidden_func_01。
+    """
+    eff_salt = (salt if salt is not None else os.environ.get("HIDDEN_ALIAS_SALT", "")).strip()
     perf_real: set[str] = set()
     func_real: set[str] = set()
     alias_map: dict[str, str] = {}
@@ -429,6 +450,27 @@ def build_hidden_alias_map(items: list[tuple[str, str, str]]) -> dict[str, str]:
             perf_real.add(name)
         else:
             func_real.add(name)
+
+    if eff_salt:
+        salt_bytes = eff_salt.encode("utf-8")
+
+        def _salted_alias(real_name: str, prefix: str, used: set[str]) -> str:
+            attempt = 0
+            while True:
+                msg = real_name if attempt == 0 else f"{real_name}#{attempt}"
+                tag = hmac.new(salt_bytes, msg.encode("utf-8"), hashlib.sha256).hexdigest()[:8]
+                cand = f"{prefix}_{tag}"
+                if cand not in used:
+                    used.add(cand)
+                    return cand
+                attempt += 1
+
+        for real_name in sorted(perf_real):
+            alias_map[real_name] = _salted_alias(real_name, "hidden_perf", used_perf)
+        for real_name in sorted(func_real):
+            alias_map[real_name] = _salted_alias(real_name, "hidden_func", used_func)
+        return alias_map
+
     idx_p = 1
     for real_name in sorted(perf_real):
         while f"hidden_perf_{idx_p:02d}" in used_perf:
@@ -470,7 +512,7 @@ def sanitize_hidden_reason(status: str, raw_reason: str) -> str:
 
 
 def sanitize_result_for_output(r: TestResult, alias_name: str | None = None) -> TestResult:
-    """输出前二次兜底脱敏：确保任何 visibility=hidden 的结果绝不外泄真实题名、路径、原始失败细节或 score 侧信道。"""
+    """输出前二次兜底脱敏：隐藏项绝不外泄真实题名、路径、原始失败细节、score 及单题指纹字段。"""
     if r.visibility != VIS_HIDDEN:
         return r
     eff_name = alias_name if alias_name else r.name
@@ -481,19 +523,20 @@ def sanitize_result_for_output(r: TestResult, alias_name: str | None = None) -> 
         status=r.status,
         reason=sanitize_hidden_reason(r.status, r.reason),
         cycles=r.cycles,
-        instret=r.instret,
-        cpi=r.cpi,
-        time_100mhz_us=r.time_100mhz_us,
-        text_bytes=r.text_bytes,
-        data_bytes=r.data_bytes,
-        bss_bytes=r.bss_bytes,
+        instret=None,
+        cpi=None,
+        time_100mhz_us=None,
+        text_bytes=None,
+        data_bytes=None,
+        bss_bytes=None,
         score=None,
-        wall_s=r.wall_s,
-        bus_wait_cycles=r.bus_wait_cycles,
-        stall_cycles=r.stall_cycles,
-        flush_events=r.flush_events,
+        wall_s=0.0,
+        bus_wait_cycles=None,
+        stall_cycles=None,
+        flush_events=None,
         visibility=VIS_HIDDEN,
         benchmark_tier=r.benchmark_tier,
+        perf_track=r.perf_track,
     )
 
 
@@ -513,14 +556,82 @@ def sanitize_results_for_output(
     ]
 
 
-def _sanitize_gate_info(gate_info: dict | None, alias_map: dict[str, str]) -> dict | None:
+def _sanitize_gate_info(
+    gate_info: dict | None,
+    alias_map: dict[str, str],
+    *,
+    include_hidden_rows: bool = False,
+) -> dict | None:
     if gate_info is None:
         return None
     out = dict(gate_info)
     for k in ("failed_func_tests", "skipped_perf_tests"):
         if isinstance(out.get(k), list):
-            out[k] = [alias_map.get(str(x), str(x)) for x in out[k]]
+            if include_hidden_rows:
+                out[k] = [alias_map.get(str(x), str(x)) for x in out[k]]
+            else:
+                pub_items = [str(x) for x in out[k] if str(x) not in alias_map]
+                hid_cnt = sum(1 for x in out[k] if str(x) in alias_map)
+                if hid_cnt > 0:
+                    pub_items.append(f"hidden ({hid_cnt} items)")
+                out[k] = pub_items
     return out
+
+
+def compute_hidden_perf_summary(results: list[TestResult]) -> dict:
+    """汇总隐藏评测集的总体及四赛道通过/失败统计（绝不含单题名或单题周期指纹）。"""
+    hid = [r for r in results if r.visibility == VIS_HIDDEN]
+    if not hid:
+        return {
+            "has_hidden": False,
+            "total": 0,
+            "pass": 0,
+            "fail": 0,
+            "skip": 0,
+            "gated": 0,
+            "compat_pass_rate_pct": None,
+            "tracks": {},
+            "failed_tracks": [],
+        }
+
+    def _bucket(items: list[TestResult]) -> dict:
+        p = sum(1 for r in items if r.status == ST_PASS)
+        s = sum(1 for r in items if r.status == ST_SKIP)
+        g = sum(1 for r in items if r.status == ST_SKIP_GATED)
+        f = sum(1 for r in items if r.status in FAIL_STATES)
+        denom = len(items) - s - g
+        return {
+            "total": len(items),
+            "pass": p,
+            "fail": f,
+            "skip": s,
+            "gated": g,
+            "compat_pass_rate_pct": round(100.0 * p / denom, 1) if denom > 0 else None,
+        }
+
+    tracks: dict[str, dict] = {}
+    failed_tracks: list[str] = []
+    for trk in PERF_TRACK_ORDER:
+        t_items = [r for r in hid if r.suite in PERF_SUITES and r.perf_track == trk]
+        if t_items:
+            tb = _bucket(t_items)
+            tracks[trk] = tb
+            if tb["fail"] > 0 or tb["gated"] > 0:
+                failed_tracks.append(trk)
+    untracked_perf = [r for r in hid if r.suite in PERF_SUITES and r.perf_track not in VALID_PERF_TRACKS]
+    if untracked_perf:
+        ub = _bucket(untracked_perf)
+        tracks["other"] = ub
+        if ub["fail"] > 0 or ub["gated"] > 0:
+            failed_tracks.append("other")
+
+    overall = _bucket(hid)
+    return {
+        "has_hidden": True,
+        **overall,
+        "tracks": tracks,
+        "failed_tracks": failed_tracks,
+    }
 
 
 @dataclass
@@ -544,6 +655,7 @@ class TestResult:
     flush_events: int | None = None
     visibility: str = VIS_PUBLIC
     benchmark_tier: str = TIER_SHORTENED
+    perf_track: str | None = None
 
 
 def compute_tier_summary(results: list[TestResult]) -> dict:
@@ -655,6 +767,11 @@ def verify_host_timer_integrity(
     suite: str = "custom",
     require_host_telemetry: bool = False,
     overhead_scale: float = 1.0,
+    max_pre_cycles: int | None = None,
+    max_post_cycles: int | None = None,
+    max_pre_ratio: float | None = None,
+    max_post_ratio: float | None = None,
+    max_overhead_ratio: float | None = None,
 ) -> str | None:
     """核验被测程序串口上报的周期数与主机 C++ 底座真实仿真拍数/MMIO 采样时间戳是否一致。
 
@@ -695,10 +812,27 @@ def verify_host_timer_integrity(
             f"[ANTI_CHEAT] 上报周期数 ({reported_cycles}) 超出主机计时器首末采样跨度 ({t_span})"
         )
 
-    # 性能基准赛道 (CoreMark / Embench-IoT / riscv_benchmarks) 强制绑定首末总跨度及起停表前后开销上下界，
+    # 性能基准赛道强制绑定首末总跨度及起停表前后开销上下界，
     # 封死顶层 RTL 插入早期虚读对、延迟首次读表或提前截断末次读表刷虚假性能分的攻击
     if suite in PERF_SUITES:
         eff_scale = max(1.0, float(overhead_scale)) if math.isfinite(overhead_scale) else 1.0
+        base_max_pre = 120_000 if max_pre_cycles is None else max(0, int(max_pre_cycles))
+        base_max_post = 80_000 if max_post_cycles is None else max(0, int(max_post_cycles))
+        eff_pre_ratio = (
+            0.35
+            if (max_pre_ratio is None or not math.isfinite(float(max_pre_ratio)))
+            else min(0.95, max(0.0, float(max_pre_ratio)))
+        )
+        eff_post_ratio = (
+            None
+            if (max_post_ratio is None or not math.isfinite(float(max_post_ratio)))
+            else min(0.95, max(0.0, float(max_post_ratio)))
+        )
+        eff_ovh_ratio = (
+            0.50
+            if (max_overhead_ratio is None or not math.isfinite(float(max_overhead_ratio)))
+            else min(0.95, max(0.0, float(max_overhead_ratio)))
+        )
         if t_reads > 8:
             return (
                 f"[ANTI_CHEAT] 性能基准预期仅首尾读取 TIMER_MTIME，但主机观测到异常高频读取 ({t_reads} 次 > 8)"
@@ -719,23 +853,27 @@ def verify_host_timer_integrity(
                 )
             pre_cycles = first_read_cycle
             post_cycles = exec_cycles - last_read_cycle
-            max_pre = int(120_000 * eff_scale)
-            max_post = int(80_000 * eff_scale)
+            max_pre = int(base_max_pre * eff_scale)
+            max_post = int(base_max_post * eff_scale)
             if pre_cycles > max_pre or (
                 exec_cycles >= 50_000
-                and pre_cycles > max(int(60_000 * eff_scale), int(exec_cycles * 0.35))
+                and pre_cycles > max(int(60_000 * eff_scale), int(exec_cycles * eff_pre_ratio))
             ):
                 return (
                     f"[ANTI_CHEAT] 起表前非计时窗口拍数异常偏高 (pre_cycles={pre_cycles}, exec_cycles={exec_cycles}，"
                     "疑似顶层延迟外部 TIMER_MTIME 首次读取)"
                 )
-            if post_cycles > max_post:
+            if post_cycles > max_post or (
+                eff_post_ratio is not None
+                and exec_cycles >= 50_000
+                and post_cycles > max(int(40_000 * eff_scale), int(exec_cycles * eff_post_ratio))
+            ):
                 return (
                     f"[ANTI_CHEAT] 停表后非计时窗口拍数异常偏高 (post_cycles={post_cycles}, exec_cycles={exec_cycles}，"
                     "疑似顶层提前截断外部 TIMER_MTIME 读取)"
                 )
             if exec_cycles >= 10_000 and (pre_cycles + post_cycles) > max(
-                int(80_000 * eff_scale), int(exec_cycles * 0.5)
+                int(80_000 * eff_scale), int(exec_cycles * eff_ovh_ratio)
             ):
                 return (
                     f"[ANTI_CHEAT] 起表前/停表后非计时窗口拍数异常偏高 (pre={pre_cycles}, post={post_cycles}, "
@@ -744,7 +882,7 @@ def verify_host_timer_integrity(
         elif (
             exec_cycles is not None
             and exec_cycles >= 10_000
-            and (exec_cycles - reported_cycles) > max(int(80_000 * eff_scale), int(exec_cycles * 0.5))
+            and (exec_cycles - reported_cycles) > max(int(80_000 * eff_scale), int(exec_cycles * eff_ovh_ratio))
         ):
             return (
                 f"[ANTI_CHEAT] 性能基准上报周期 ({reported_cycles}) 占主机真实执行总拍数 ({exec_cycles}) 比例异常偏低"
@@ -1229,6 +1367,8 @@ def run_one(
     benchmark_tier = str(doc.get("benchmark_tier") or TIER_SHORTENED)
     if benchmark_tier not in VALID_TIERS:
         benchmark_tier = TIER_SHORTENED
+    raw_track = doc.get("perf_track")
+    perf_track = str(raw_track) if raw_track in VALID_PERF_TRACKS else None
     is_hidden = visibility == VIS_HIDDEN
     test_dir = yaml_path.parent.resolve()
     rel_dir = f"<hidden>/{name}" if is_hidden else safe_rel(test_dir)
@@ -1244,6 +1384,7 @@ def run_one(
             reason=final_reason,
             visibility=visibility,
             benchmark_tier=benchmark_tier,
+            perf_track=perf_track,
             **kwargs,
         )
 
@@ -1313,8 +1454,10 @@ def run_one(
             env["OPT"] = eff_opt
             env["IBEX_TRACE"] = "1" if ibex_trace else "0"
             extra_list: list[str] = list(doc["build"].get("extra_cflags") or [])
+            # 隐藏测试禁用核自报 CSR instret 采集，阻断通过 minstret 传出隐藏信息的数值侧信道且零误报
             has_csr_instret = (
-                ("Zicsr" in core_cfg.isa_extensions or "Zicntr" in core_cfg.isa_extensions)
+                (not is_hidden)
+                and ("Zicsr" in core_cfg.isa_extensions or "Zicntr" in core_cfg.isa_extensions)
                 and core_cfg.instret_source != "none"
             )
             if not has_csr_instret:
@@ -1530,6 +1673,7 @@ def run_one(
             eff_wait_scale = 1.0 + eff_lat_chk + (
                 (eff_smax_chk if eff_smax_chk is not None else 3) * 0.75 if eff_seed_chk > 0 else 0.0
             )
+            measure_cfg = doc.get("measure_region") or {}
             timer_err = verify_host_timer_integrity(
                 cycles,
                 host_telemetry,
@@ -1537,12 +1681,19 @@ def run_one(
                 suite=suite,
                 require_host_telemetry=must_have_telemetry,
                 overhead_scale=max(1.0, core_cfg.cycle_scale * eff_wait_scale),
+                max_pre_cycles=measure_cfg.get("max_pre_cycles"),
+                max_post_cycles=measure_cfg.get("max_post_cycles"),
+                max_pre_ratio=measure_cfg.get("max_pre_ratio"),
+                max_post_ratio=measure_cfg.get("max_post_ratio"),
+                max_overhead_ratio=measure_cfg.get("max_overhead_ratio"),
             )
             if timer_err:
                 status = ST_FAIL_SIM
                 reason = sanitize_hidden_reason(status, timer_err) if is_hidden else timer_err
                 cycles = None
                 score = None
+        if is_hidden:
+            instret = None
         cpi = round(cycles / instret, 3) if (cycles is not None and instret and instret > 0) else None
         time_100mhz_us = round(cycles / 100.0, 2) if cycles is not None else None
 
@@ -1564,9 +1715,42 @@ def run_one(
         )
 
 
+def _summarize_failed_names(
+    items: list[TestResult],
+    *,
+    include_hidden_rows: bool = False,
+    alias_map: dict[str, str] | None = None,
+    hidden_kind: str = "perf",
+) -> list[str]:
+    """格式化失败项清单：公开项保留真名；隐藏项默认按赛道/计数聚合，仅在 include_hidden_rows=True 时使用匿名代号。"""
+    pub_failed = [r.name for r in items if r.status in FAIL_STATES and r.visibility != VIS_HIDDEN]
+    hid_failed = [r for r in items if r.status in FAIL_STATES and r.visibility == VIS_HIDDEN]
+    if not hid_failed:
+        return pub_failed
+    if include_hidden_rows:
+        amap = alias_map or {}
+        return pub_failed + [amap.get(r.name, r.name) for r in hid_failed]
+    if hidden_kind == "perf":
+        by_track: dict[str, int] = {}
+        for r in hid_failed:
+            tk = r.perf_track if r.perf_track in VALID_PERF_TRACKS else "other"
+            by_track[tk] = by_track.get(tk, 0) + 1
+        out = list(pub_failed)
+        for tk in (*PERF_TRACK_ORDER, "other"):
+            cnt = by_track.get(tk, 0)
+            if cnt > 0:
+                lbl = f"hidden:{tk} ({cnt})" if tk != "other" else f"hidden_perf ({cnt})"
+                out.append(lbl)
+        return out
+    return pub_failed + [f"hidden_func ({len(hid_failed)})"]
+
+
 def evaluate_certification(
     results: list[TestResult],
     gate_info: dict | None = None,
+    *,
+    include_hidden_rows: bool = False,
+    alias_map: dict[str, str] | None = None,
 ) -> dict:
     """按「功能合规认证 vs 性能评测打分分离」原则计算单核认证资格与分层统计。"""
     func_res = [r for r in results if r.suite in FUNC_SUITES]
@@ -1574,19 +1758,25 @@ def evaluate_certification(
 
     func_pass = sum(1 for r in func_res if r.status == ST_PASS)
     func_skip = sum(1 for r in func_res if r.status == ST_SKIP)
-    func_failed = [r.name for r in func_res if r.status in FAIL_STATES]
+    func_fail_cnt = sum(1 for r in func_res if r.status in FAIL_STATES)
+    func_failed = _summarize_failed_names(
+        func_res, include_hidden_rows=include_hidden_rows, alias_map=alias_map, hidden_kind="func"
+    )
 
     perf_pass = sum(1 for r in perf_res if r.status == ST_PASS)
     perf_skip = sum(1 for r in perf_res if r.status == ST_SKIP)
     perf_gated = sum(1 for r in perf_res if r.status == ST_SKIP_GATED)
-    perf_failed = [r.name for r in perf_res if r.status in FAIL_STATES]
+    perf_fail_cnt = sum(1 for r in perf_res if r.status in FAIL_STATES)
+    perf_failed = _summarize_failed_names(
+        perf_res, include_hidden_rows=include_hidden_rows, alias_map=alias_map, hidden_kind="perf"
+    )
 
-    all_failed = [r.name for r in results if r.status in FAIL_STATES]
+    all_fail_cnt = sum(1 for r in results if r.status in FAIL_STATES)
 
     func_compat_denom = len(func_res) - func_skip
     func_compat_pct = round(100.0 * func_pass / func_compat_denom, 1) if func_compat_denom > 0 else None
 
-    if func_failed or all_failed:
+    if func_fail_cnt > 0 or all_fail_cnt > 0:
         status = CERT_DISQUALIFIED
     elif func_compat_denom == 0:
         status = CERT_UNVERIFIED
@@ -1599,13 +1789,13 @@ def evaluate_certification(
         "func_total": len(func_res),
         "func_pass": func_pass,
         "func_skip": func_skip,
-        "func_fail": len(func_failed),
+        "func_fail": func_fail_cnt,
         "func_compat_rate_pct": func_compat_pct,
         "perf_total": len(perf_res),
         "perf_pass": perf_pass,
         "perf_skip": perf_skip,
         "perf_gated": perf_gated,
-        "perf_fail": len(perf_failed),
+        "perf_fail": perf_fail_cnt,
         "failed_func_tests": func_failed,
         "failed_perf_tests": perf_failed,
         "gate_enabled": bool(gate_info and gate_info.get("enabled")),
@@ -1620,19 +1810,24 @@ def format_markdown_table(
     gate_info: dict | None = None,
     rerun_summary: dict | None = None,
     sandbox_cfg: SandboxConfig | None = None,
+    *,
+    include_hidden_rows: bool = False,
 ) -> str:
-    alias_map = build_hidden_alias_map([(r.name, r.suite, r.visibility) for r in results])
-    results = sanitize_results_for_output(results, alias_map=alias_map)
-    gate_info = _sanitize_gate_info(gate_info, alias_map)
+    raw_results = list(results)
+    alias_map = build_hidden_alias_map([(r.name, r.suite, r.visibility) for r in raw_results])
+    sanitized_all = sanitize_results_for_output(raw_results, alias_map=alias_map)
+    gate_info = _sanitize_gate_info(gate_info, alias_map, include_hidden_rows=include_hidden_rows)
     counts = {st: 0 for st in ALL_STATES}
     gated_cnt = 0
-    for r in results:
+    for r in raw_results:
         if r.status == ST_SKIP_GATED:
             gated_cnt += 1
         else:
             counts[r.status] = counts.get(r.status, 0) + 1
     isa_str = ",".join(sorted(core_cfg.isa_extensions))
-    cert = evaluate_certification(results, gate_info=gate_info)
+    cert = evaluate_certification(
+        raw_results, gate_info=gate_info, include_hidden_rows=include_hidden_rows, alias_map=alias_map
+    )
     cert_zh = {
         CERT_CERTIFIED: "✅ CERTIFIED（功能合规认证通过）",
         CERT_DISQUALIFIED: f"⚠️ DISQUALIFIED（未过功能合规门禁：{', '.join(cert['failed_func_tests'] or cert['failed_perf_tests'])}）",
@@ -1667,38 +1862,68 @@ def format_markdown_table(
     stat_bits = " | ".join(f"`{st}`={counts[st]}" for st in ALL_STATES)
     if gated_cnt:
         stat_bits += f" | `{ST_SKIP_GATED}`={gated_cnt}"
-    vis_summary = compute_visibility_summary(results)
+    vis_summary = compute_visibility_summary(raw_results)
+    hidden_summary = compute_hidden_perf_summary(raw_results)
     if vis_summary["has_hidden"]:
         pub_s, hid_s = vis_summary["public"], vis_summary["hidden"]
         pub_pct = f"{pub_s['compat_pass_rate_pct']:.1f}%" if pub_s["compat_pass_rate_pct"] is not None else "-"
         hid_pct = f"{hid_s['compat_pass_rate_pct']:.1f}%" if hid_s["compat_pass_rate_pct"] is not None else "-"
+        omit_note = "对外仅公开四赛道聚合统计，不输出隐藏逐题明细" if not include_hidden_rows else "隐藏用例失败严格脱敏"
         lines.append(
             f"- 公开 / 隐藏分项：公开集 `{pub_s['pass']}/{pub_s['total']}` ({pub_pct}) | "
-            f"🔒 隐藏集 `{hid_s['pass']}/{hid_s['total']}` ({hid_pct})（隐藏用例失败严格脱敏，不输出输入与期望值）"
+            f"🔒 隐藏集 `{hid_s['pass']}/{hid_s['total']}` ({hid_pct})（{omit_note}）"
         )
-    tier_summary = compute_tier_summary(results)
+    tier_summary = compute_tier_summary(raw_results)
     lines.append(
         f"- 评测档位：**{tier_summary['label_zh']}**（`shortened_sim`={tier_summary['shortened_sim_count']} · `formal_hardware`={tier_summary['formal_hardware_count']}）"
     )
-    lines.extend([
-        f"- 6 态统计：总计 **{len(results)}** | {stat_bits}",
-        "",
-        "| 程序名 | 层级 | 状态 | 周期 (`CYCLES`) | 退休指令 | CPI | 100MHz 耗时 (us) | `.text` (B) | 得分 | 备注 |",
-        "| :--- | :---: | :---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |",
-    ])
-    for r in results:
-        r = sanitize_result_for_output(r)
-        cyc = f"{r.cycles:,}" if r.cycles is not None else "-"
-        ins = f"{r.instret:,}" if r.instret is not None else "-"
-        cpi = f"{r.cpi:.3f}" if r.cpi is not None else "-"
-        tus = f"{r.time_100mhz_us:,.2f}" if r.time_100mhz_us is not None else "-"
-        txt = f"{r.text_bytes:,}" if r.text_bytes is not None else "-"
-        scr = r.score or "-"
-        rsn = r.reason or "-"
-        name_cell = f"`{r.name}` 🔒" if r.visibility == VIS_HIDDEN else f"`{r.name}`"
-        lines.append(
-            f"| {name_cell} | `{r.suite}` | **{r.status}** | {cyc} | {ins} | {cpi} | {tus} | {txt} | {scr} | {rsn} |"
-        )
+    lines.append(f"- 6 态统计：总计 **{len(raw_results)}** | {stat_bits}")
+
+    if hidden_summary["has_hidden"] and not include_hidden_rows:
+        lines.extend([
+            "",
+            "## 🔒 隐藏评测集按赛道聚合汇总（不输出单题明细与指纹）",
+            "",
+            "| 性能赛道 | 通过 | 失败 | 跳过 | 门禁跳过 | 总计 | 兼容通过率 |",
+            "| :--- | ---: | ---: | ---: | ---: | ---: | ---: |",
+        ])
+        tracks_map = hidden_summary.get("tracks") or {}
+        if tracks_map:
+            for trk in (*PERF_TRACK_ORDER, "other"):
+                tb = tracks_map.get(trk)
+                if not tb:
+                    continue
+                lbl = PERF_TRACK_LABELS_ZH.get(trk, "其他隐藏性能 (Other)")
+                pct_s = f"{tb['compat_pass_rate_pct']:.1f}%" if tb["compat_pass_rate_pct"] is not None else "-"
+                lines.append(
+                    f"| {lbl} | {tb['pass']} | {tb['fail']} | {tb['skip']} | {tb['gated']} | {tb['total']} | {pct_s} |"
+                )
+        else:
+            pct_s = f"{hidden_summary['compat_pass_rate_pct']:.1f}%" if hidden_summary["compat_pass_rate_pct"] is not None else "-"
+            lines.append(
+                f"| 隐藏测试合计 | {hidden_summary['pass']} | {hidden_summary['fail']} | {hidden_summary['skip']} | {hidden_summary['gated']} | {hidden_summary['total']} | {pct_s} |"
+            )
+
+    visible_results = sanitized_all if include_hidden_rows else [r for r in sanitized_all if r.visibility != VIS_HIDDEN]
+    if visible_results:
+        lines.extend([
+            "",
+            "| 程序名 | 层级 | 状态 | 周期 (`CYCLES`) | 退休指令 | CPI | 100MHz 耗时 (us) | `.text` (B) | 得分 | 备注 |",
+            "| :--- | :---: | :---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |",
+        ])
+        for r in visible_results:
+            r = sanitize_result_for_output(r)
+            cyc = f"{r.cycles:,}" if r.cycles is not None else "-"
+            ins = f"{r.instret:,}" if r.instret is not None else "-"
+            cpi = f"{r.cpi:.3f}" if r.cpi is not None else "-"
+            tus = f"{r.time_100mhz_us:,.2f}" if r.time_100mhz_us is not None else "-"
+            txt = f"{r.text_bytes:,}" if r.text_bytes is not None else "-"
+            scr = r.score or "-"
+            rsn = r.reason or "-"
+            name_cell = f"`{r.name}` 🔒" if r.visibility == VIS_HIDDEN else f"`{r.name}`"
+            lines.append(
+                f"| {name_cell} | `{r.suite}` | **{r.status}** | {cyc} | {ins} | {cpi} | {tus} | {txt} | {scr} | {rsn} |"
+            )
     lines.append("")
     return "\n".join(lines)
 
@@ -1708,20 +1933,26 @@ def print_terminal_summary(
     results: list[TestResult],
     total_wall_s: float,
     gate_info: dict | None = None,
+    *,
+    include_hidden_rows: bool = False,
 ) -> None:
-    alias_map = build_hidden_alias_map([(r.name, r.suite, r.visibility) for r in results])
-    results = sanitize_results_for_output(results, alias_map=alias_map)
-    gate_info = _sanitize_gate_info(gate_info, alias_map)
+    raw_results = list(results)
+    alias_map = build_hidden_alias_map([(r.name, r.suite, r.visibility) for r in raw_results])
+    sanitized_all = sanitize_results_for_output(raw_results, alias_map=alias_map)
+    gate_info = _sanitize_gate_info(gate_info, alias_map, include_hidden_rows=include_hidden_rows)
     isa_str = ",".join(sorted(core_cfg.isa_extensions))
-    cert = evaluate_certification(results, gate_info=gate_info)
+    cert = evaluate_certification(
+        raw_results, gate_info=gate_info, include_hidden_rows=include_hidden_rows, alias_map=alias_map
+    )
     print(
         f"\n=== DUT: {core_cfg.display_name} ({core_cfg.name} | Profile={core_cfg.isa_profile} | "
         f"Track={core_cfg.isa_track} | ISA={isa_str} | Cert={cert['status']}) ==="
     )
+    visible_results = sanitized_all if include_hidden_rows else [r for r in sanitized_all if r.visibility != VIS_HIDDEN]
     hdr = f"{'Name':<18} {'Suite':<7} {'Status':<18} {'Cycles':>10} {'Instret':>10} {'CPI':>7} {'100MHz(us)':>11} {'Text(B)':>8} {'Score':>7}  Reason"
     print(hdr)
     print("-" * len(hdr))
-    for r in results:
+    for r in visible_results:
         cyc = f"{r.cycles}" if r.cycles is not None else "-"
         ins = f"{r.instret}" if r.instret is not None else "-"
         cpi = f"{r.cpi:.3f}" if r.cpi is not None else "-"
@@ -1731,20 +1962,26 @@ def print_terminal_summary(
         disp_name = f"{r.name}[H]" if r.visibility == VIS_HIDDEN else r.name
         print(f"{disp_name:<18} {r.suite:<7} {r.status:<18} {cyc:>10} {ins:>10} {cpi:>7} {tus:>11} {txt:>8} {scr:>7}  {r.reason}")
     print("-" * len(hdr))
-    counts = {st: sum(1 for r in results if r.status == st) for st in ALL_STATES}
-    gated_cnt = sum(1 for r in results if r.status == ST_SKIP_GATED)
+    counts = {st: sum(1 for r in raw_results if r.status == st) for st in ALL_STATES}
+    gated_cnt = sum(1 for r in raw_results if r.status == ST_SKIP_GATED)
     summary = "  ".join(f"{st}={counts[st]}" for st in ALL_STATES)
     if gated_cnt:
         summary += f"  {ST_SKIP_GATED}={gated_cnt}"
-    print(f"TOTAL={len(results)}  WALL={total_wall_s:.2f}s  CERT={cert['status']}  |  {summary}")
-    vis_summary = compute_visibility_summary(results)
+    print(f"TOTAL={len(raw_results)}  WALL={total_wall_s:.2f}s  CERT={cert['status']}  |  {summary}")
+    vis_summary = compute_visibility_summary(raw_results)
     if vis_summary["has_hidden"]:
         pub_s, hid_s = vis_summary["public"], vis_summary["hidden"]
         pub_pct = f"{pub_s['compat_pass_rate_pct']:.1f}%" if pub_s["compat_pass_rate_pct"] is not None else "-"
         hid_pct = f"{hid_s['compat_pass_rate_pct']:.1f}%" if hid_s["compat_pass_rate_pct"] is not None else "-"
+        hid_summary = compute_hidden_perf_summary(raw_results)
+        trk_bits = " ".join(
+            f"{tk}:{tb['pass']}/{tb['total']}"
+            for tk, tb in (hid_summary.get("tracks") or {}).items()
+        )
+        trk_tail = f" [{trk_bits}]" if trk_bits else ""
         print(
             f"VISIBILITY: PUBLIC={pub_s['pass']}/{pub_s['total']} ({pub_pct})  |  "
-            f"HIDDEN={hid_s['pass']}/{hid_s['total']} ({hid_pct}) [anti-cheat redacted]"
+            f"HIDDEN={hid_s['pass']}/{hid_s['total']} ({hid_pct}){trk_tail} [anti-cheat redacted]"
         )
 
 
@@ -1759,16 +1996,24 @@ def write_outputs(
     gate_info: dict | None = None,
     rerun_summary: dict | None = None,
     sandbox_cfg: SandboxConfig | None = None,
+    *,
+    include_hidden_rows: bool = False,
 ) -> None:
-    alias_map = build_hidden_alias_map([(r.name, r.suite, r.visibility) for r in results])
-    results = sanitize_results_for_output(results, alias_map=alias_map)
-    gate_info = _sanitize_gate_info(gate_info, alias_map)
-    counts = {st: sum(1 for r in results if r.status == st) for st in ALL_STATES}
-    gated_cnt = sum(1 for r in results if r.status == ST_SKIP_GATED)
+    raw_results = list(results)
+    alias_map = build_hidden_alias_map([(r.name, r.suite, r.visibility) for r in raw_results])
+    sanitized_all = sanitize_results_for_output(raw_results, alias_map=alias_map)
+    gate_info = _sanitize_gate_info(gate_info, alias_map, include_hidden_rows=include_hidden_rows)
+    counts = {st: sum(1 for r in raw_results if r.status == st) for st in ALL_STATES}
+    gated_cnt = sum(1 for r in raw_results if r.status == ST_SKIP_GATED)
     if gated_cnt:
         counts[ST_SKIP_GATED] = gated_cnt
-    cert = evaluate_certification(results, gate_info=gate_info)
-    vis_summary = compute_visibility_summary(results)
+    cert = evaluate_certification(
+        raw_results, gate_info=gate_info, include_hidden_rows=include_hidden_rows, alias_map=alias_map
+    )
+    vis_summary = compute_visibility_summary(raw_results)
+    hidden_summary = compute_hidden_perf_summary(raw_results)
+    tier_summary = compute_tier_summary(raw_results)
+    visible_results = sanitized_all if include_hidden_rows else [r for r in sanitized_all if r.visibility != VIS_HIDDEN]
     if json_path:
         json_path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
@@ -1785,38 +2030,41 @@ def write_outputs(
             "isa_profile": core_cfg.isa_profile,
             "isa_track": core_cfg.isa_track,
             "isa_probe": load_isa_probe_summary(core_cfg.name),
-            "suite_profile": suite_cfg.to_profile_dict(len(results)) if suite_cfg is not None else None,
+            "suite_profile": suite_cfg.to_profile_dict(len(raw_results)) if suite_cfg is not None else None,
             "certification": cert,
             "visibility_summary": vis_summary,
-            "tier_summary": compute_tier_summary(results),
+            "hidden_perf_summary": hidden_summary,
+            "hidden_rows_omitted": bool(vis_summary["has_hidden"] and not include_hidden_rows),
+            "tier_summary": tier_summary,
             "func_gate": gate_info,
             "rerun_summary": rerun_summary,
             "sandbox": sandbox_cfg.to_dict() if sandbox_cfg is not None else {"mode": "none"},
             "total_wall_s": round(total_wall_s, 2),
             "counts": counts,
-            "results": [asdict(r) for r in results],
+            "results": [asdict(r) for r in visible_results],
         }
         tmp_json = json_path.with_name(f".{json_path.name}.tmp.{os.getpid()}")
         tmp_json.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n")
         os.replace(tmp_json, json_path)
     if csv_path:
         csv_path.parent.mkdir(parents=True, exist_ok=True)
-        fields = list(asdict(results[0]).keys()) if results else list(TestResult.__dataclass_fields__.keys())
+        fields = list(asdict(visible_results[0]).keys()) if visible_results else list(TestResult.__dataclass_fields__.keys())
         with csv_path.open("w", encoding="utf-8", newline="") as f:
             w = csv.DictWriter(f, fieldnames=fields)
             w.writeheader()
-            for r in results:
+            for r in visible_results:
                 w.writerow(asdict(r))
     if md_path:
         md_path.parent.mkdir(parents=True, exist_ok=True)
         md_path.write_text(
             format_markdown_table(
-                results,
+                raw_results,
                 core_cfg,
                 suite_cfg=suite_cfg,
                 gate_info=gate_info,
                 rerun_summary=rerun_summary,
                 sandbox_cfg=sandbox_cfg,
+                include_hidden_rows=include_hidden_rows,
             ),
             encoding="utf-8",
             newline="\n",
@@ -2004,48 +2252,101 @@ def _geomean(vals: list[float]) -> float | None:
     return math.exp(sum(math.log(x) for x in pos) / len(pos))
 
 
-EMBENCH_IOT_BENCHMARKS = frozenset({
-    "aha-mont64", "aha_mont64",
-    "crc32",
-    "cubic",
-    "depthconv",
-    "edn",
-    "huffbench",
-    "matmult-int", "matmult_int",
-    "md5sum",
-    "minver",
-    "nbody",
-    "nettle-aes", "nettle_aes",
-    "nettle-sha256", "nettle_sha256",
-    "nsichneu",
-    "picojpeg",
-    "primecount",
-    "qrduino",
-    "sglib-combined", "sglib_combined",
-    "slre",
-    "st",
-    "statemate",
-    "tarfind",
-    "ud",
-    "wikisort",
-})
-NON_EMBENCH_PERF_BENCHMARKS = frozenset({
-    "median", "qsort", "rsort", "towers", "vvadd", "dhrystone",
-    "mm", "mt-matmul", "mt-vvadd", "multiply", "pmp", "spmv",
-    "binary_search", "fir_2d", "mem_stride", "pointer_chase",
-})
+def _compute_perf_track_metrics(
+    sub_cfgs: list[CoreConfig],
+    sub_maps: list[dict[str, TestResult]],
+    raw_order: list[str],
+    cert_map: dict[str, dict],
+) -> tuple[dict[str, dict[str, float | None]], dict[str, dict[str, dict]]]:
+    """按 perf_track (compute / control / memory / composite) 计算各核四赛道相对基线几何平均得分与通过统计。"""
+    scores_by_core: dict[str, dict[str, float | None]] = {
+        c.name: {tk: None for tk in PERF_TRACK_ORDER} for c in sub_cfgs
+    }
+    details_by_core: dict[str, dict[str, dict]] = {c.name: {} for c in sub_cfgs}
 
+    for trk in PERF_TRACK_ORDER:
+        t_order = [
+            n for n in raw_order
+            if sub_maps[0][n].suite in PERF_SUITES and sub_maps[0][n].perf_track == trk
+        ]
+        if not t_order:
+            for c in sub_cfgs:
+                details_by_core[c.name][trk] = {
+                    "score": None,
+                    "cycle_ratio": None,
+                    "pass": 0,
+                    "fail": 0,
+                    "skip": 0,
+                    "gated": 0,
+                    "total": 0,
+                }
+            continue
 
-def _is_embench_benchmark(r: TestResult) -> bool:
-    if r.suite != "bench":
-        return False
-    low_name = r.name.lower()
-    low_dir = r.rel_dir.lower()
-    if low_name.startswith("coremark") or "coremark" in low_dir:
-        return False
-    if low_name in NON_EMBENCH_PERF_BENCHMARKS or "riscv_benchmarks" in low_dir or "perf_micro" in low_dir:
-        return False
-    return low_name in EMBENCH_IOT_BENCHMARKS or "embench" in low_dir or low_name.startswith("embench")
+        t_active = [
+            i for i, m in enumerate(sub_maps)
+            if any(m[n].status == ST_PASS and m[n].cycles for n in t_order)
+        ]
+        t_eligible = [
+            i for i in t_active
+            if i == 0 or cert_map[sub_cfgs[i].name]["eligible_for_rank"]
+        ]
+        t_pool = t_eligible if t_eligible else t_active
+        t_base_idx = 0 if 0 in t_pool else (t_pool[0] if t_pool else 0)
+        t_base_cfg = sub_cfgs[t_base_idx]
+        t_base_map = sub_maps[t_base_idx]
+
+        t_common: list[str] = []
+        t_ratios: dict[str, list[float]] = {c.name: [] for c in sub_cfgs}
+        if t_pool:
+            for n in t_order:
+                if all(sub_maps[i][n].status == ST_PASS and sub_maps[i][n].cycles for i in t_pool):
+                    t_common.append(n)
+                    bcyc = t_base_map[n].cycles or 1
+                    for i in t_pool:
+                        cn = sub_cfgs[i].name
+                        t_ratios[cn].append(1.0 if cn == t_base_cfg.name else (sub_maps[i][n].cycles / bcyc))
+            for i in t_active:
+                if i in t_pool:
+                    continue
+                cn = sub_cfgs[i].name
+                for n in t_order:
+                    r0, r1 = t_base_map[n], sub_maps[i][n]
+                    if r0.status == ST_PASS and r1.status == ST_PASS and r0.cycles and r1.cycles:
+                        t_ratios[cn].append(r1.cycles / r0.cycles)
+
+        for i, (c, m) in enumerate(zip(sub_cfgs, sub_maps)):
+            cn = c.name
+            t_pass = sum(1 for n in t_order if m[n].status == ST_PASS)
+            t_skip = sum(1 for n in t_order if m[n].status == ST_SKIP)
+            t_gated = sum(1 for n in t_order if m[n].status == ST_SKIP_GATED)
+            t_fail = sum(1 for n in t_order if m[n].status in FAIL_STATES)
+            t_denom = len(t_order) - t_skip - t_gated
+
+            gm_val: float | None = None
+            sc_val: float | None = None
+            if t_common and i in t_active:
+                gm_raw = 1.0 if cn == t_base_cfg.name else _geomean(t_ratios[cn])
+                if gm_raw and gm_raw > 0:
+                    gm_val = round(gm_raw, 3)
+                    raw_sc = 100.0 / gm_raw
+                    if t_denom > 0 and t_pass < t_denom:
+                        raw_sc *= t_pass / t_denom
+                    sc_val = round(raw_sc, 1)
+            elif t_denom > 0 and t_pass == 0:
+                sc_val = 0.0
+
+            scores_by_core[cn][trk] = sc_val
+            details_by_core[cn][trk] = {
+                "score": sc_val,
+                "cycle_ratio": gm_val,
+                "pass": t_pass,
+                "fail": t_fail,
+                "skip": t_skip,
+                "gated": t_gated,
+                "total": len(t_order),
+            }
+
+    return scores_by_core, details_by_core
 
 
 def build_comparison_report(
@@ -2054,12 +2355,14 @@ def build_comparison_report(
     suite_cfg: SuiteConfig | None = None,
     gate_infos: list[dict] | None = None,
     sandbox_cfg: SandboxConfig | None = None,
+    *,
+    include_hidden_rows: bool = False,
 ) -> tuple[str, dict]:
     raw_all_res = all_res
     shared_alias_map = build_hidden_alias_map(
         [(r.name, r.suite, r.visibility) for res in raw_all_res for r in res]
     )
-    # 在隐藏集盲测匿名化前提取核级聚合 CoreMark 得分与真实 Embench-IoT 列表（单题明细 rows 仍严格盲测脱敏）
+    # 在任何隐藏集脱敏与裁剪之前，基于原始结果提取核级聚合指标（CoreMark 汇总、四赛道分、代码密度分、通过率与双维得分）
     coremark_agg: dict[str, dict[str, float | None]] = {}
     for cfg, raw_res in zip(cfgs, raw_all_res):
         raw_map = {r.name: r for r in raw_res}
@@ -2076,29 +2379,32 @@ def build_comparison_report(
                         cm3_val = float(v_str)
         coremark_agg[cfg.name] = {"coremark_o2": cm2_val, "coremark_o3": cm3_val}
 
-    raw_embench_names = [
-        shared_alias_map.get(r.name, r.name)
-        for r in raw_all_res[0]
-        if _is_embench_benchmark(r)
-    ]
-
-    all_res = [sanitize_results_for_output(res, alias_map=shared_alias_map) for res in raw_all_res]
+    sanitized_all_res = [sanitize_results_for_output(res, alias_map=shared_alias_map) for res in raw_all_res]
     if gate_infos is not None:
-        gate_infos = [_sanitize_gate_info(g, shared_alias_map) for g in gate_infos]
+        gate_infos = [
+            _sanitize_gate_info(g, shared_alias_map, include_hidden_rows=include_hidden_rows)
+            for g in gate_infos
+        ]
     base_cfg = cfgs[0]
-    maps = [{r.name: r for r in res} for res in all_res]
-    order = [r.name for r in all_res[0]]
+    raw_maps = [{r.name: r for r in res} for res in raw_all_res]
+    raw_order = [r.name for r in raw_all_res[0]]
+    sanitized_maps = [{r.name: r for r in res} for res in sanitized_all_res]
     core_names = [c.name for c in cfgs]
     gate_map = {
         c.name: (gate_infos[idx] if gate_infos and idx < len(gate_infos) else None)
         for idx, c in enumerate(cfgs)
     }
     cert_map = {
-        c.name: evaluate_certification(res, gate_info=gate_map[c.name])
-        for c, res in zip(cfgs, all_res)
+        c.name: evaluate_certification(
+            res,
+            gate_info=gate_map[c.name],
+            include_hidden_rows=include_hidden_rows,
+            alias_map=shared_alias_map,
+        )
+        for c, res in zip(cfgs, raw_all_res)
     }
 
-    # 全体 N 核共同 PASS 交集 + 每个核相对基线核的配对共同 PASS
+    # 全体 N 核共同 PASS 交集 + 每个核相对基线核的配对共同 PASS（全部基于原始结果计算；输出 rows 默认省略隐藏逐题明细）
     all_common_names: list[str] = []
     pair_ratios: dict[str, list[float]] = {cn: [] for cn in core_names}
     all_common_ratios: dict[str, list[float]] = {cn: [] for cn in core_names}
@@ -2107,49 +2413,59 @@ def build_comparison_report(
     pass_cpis: dict[str, list[float]] = {cn: [] for cn in core_names}
     rows_json: list[dict] = []
 
-    for name in order:
-        r_base = maps[0][name]
-        row_obj: dict = {
-            "name": name,
-            "suite": r_base.suite,
-            "visibility": r_base.visibility,
-            "benchmark_tier": r_base.benchmark_tier,
-        }
+    for raw_name in raw_order:
+        r_base_raw = raw_maps[0][raw_name]
+        is_hidden_row = r_base_raw.visibility == VIS_HIDDEN
         cycle_ratios: dict[str, float | None] = {}
         all_pass = True
 
-        for cfg, m in zip(cfgs, maps):
-            r = sanitize_result_for_output(m[name])
-            row_obj[cfg.name] = asdict(r)
-            if r.status == ST_PASS and r.cpi is not None:
-                pass_cpis[cfg.name].append(r.cpi)
-            if r.status != ST_PASS or not r.cycles:
+        for cfg, rm in zip(cfgs, raw_maps):
+            r_raw = rm[raw_name]
+            if r_raw.status == ST_PASS and r_raw.cpi is not None:
+                pass_cpis[cfg.name].append(r_raw.cpi)
+            if r_raw.status != ST_PASS or not r_raw.cycles:
                 all_pass = False
 
             if cfg.name == base_cfg.name:
-                cycle_ratios[cfg.name] = 1.0 if (r.status == ST_PASS and r.cycles) else None
-            elif r_base.status == ST_PASS and r.status == ST_PASS and r_base.cycles and r.cycles:
-                rt = r.cycles / r_base.cycles
+                cycle_ratios[cfg.name] = 1.0 if (r_raw.status == ST_PASS and r_raw.cycles) else None
+            elif r_base_raw.status == ST_PASS and r_raw.status == ST_PASS and r_base_raw.cycles and r_raw.cycles:
+                rt = r_raw.cycles / r_base_raw.cycles
                 cycle_ratios[cfg.name] = round(rt, 3)
                 pair_ratios[cfg.name].append(rt)
-                suite_pair_ratios[cfg.name].setdefault(r_base.suite, []).append(rt)
+                suite_pair_ratios[cfg.name].setdefault(r_base_raw.suite, []).append(rt)
             else:
                 cycle_ratios[cfg.name] = None
 
         if all_pass:
-            all_common_names.append(name)
-            for cfg, m in zip(cfgs, maps):
-                r = m[name]
-                if r.cpi is not None:
-                    all_common_cpis[cfg.name].append(r.cpi)
+            all_common_names.append(raw_name)
+            for cfg, rm in zip(cfgs, raw_maps):
+                r_raw = rm[raw_name]
+                if r_raw.cpi is not None:
+                    all_common_cpis[cfg.name].append(r_raw.cpi)
                 if cfg.name == base_cfg.name:
                     all_common_ratios[cfg.name].append(1.0)
-                elif r_base.cycles and r.cycles:
-                    all_common_ratios[cfg.name].append(r.cycles / r_base.cycles)
+                elif r_base_raw.cycles and r_raw.cycles:
+                    all_common_ratios[cfg.name].append(r_raw.cycles / r_base_raw.cycles)
+
+        if is_hidden_row and not include_hidden_rows:
+            continue
+
+        pub_name = shared_alias_map.get(raw_name, raw_name) if is_hidden_row else raw_name
+        row_obj: dict = {
+            "name": pub_name,
+            "suite": r_base_raw.suite,
+            "visibility": r_base_raw.visibility,
+            "benchmark_tier": r_base_raw.benchmark_tier,
+        }
+        if r_base_raw.perf_track is not None:
+            row_obj["perf_track"] = r_base_raw.perf_track
+        for cfg, sm in zip(cfgs, sanitized_maps):
+            r_out = sanitize_result_for_output(sm[pub_name])
+            row_obj[cfg.name] = asdict(r_out)
 
         row_obj["cycle_ratios"] = cycle_ratios
         item_scores: dict[str, float | None] = {}
-        if r_base.suite in PERF_SUITES:
+        if r_base_raw.suite in PERF_SUITES:
             score_scale = {
                 "kind": "perf_relative_100",
                 "baseline_core": base_cfg.name,
@@ -2157,13 +2473,13 @@ def build_comparison_report(
                 "uncapped": True,
                 "formula": "100 * baseline_cycles / dut_cycles",
             }
-            for cfg, m in zip(cfgs, maps):
-                r = m[name]
-                if r.status == ST_PASS and r_base.status == ST_PASS and r.cycles and r_base.cycles:
-                    item_scores[cfg.name] = 100.0 if cfg.name == base_cfg.name else round(100.0 * r_base.cycles / r.cycles, 1)
-                elif r.status in (ST_SKIP, ST_SKIP_GATED):
+            for cfg, rm in zip(cfgs, raw_maps):
+                r_raw = rm[raw_name]
+                if r_raw.status == ST_PASS and r_base_raw.status == ST_PASS and r_raw.cycles and r_base_raw.cycles:
+                    item_scores[cfg.name] = 100.0 if cfg.name == base_cfg.name else round(100.0 * r_base_raw.cycles / r_raw.cycles, 1)
+                elif r_raw.status in (ST_SKIP, ST_SKIP_GATED):
                     item_scores[cfg.name] = None
-                elif r.status in FAIL_STATES:
+                elif r_raw.status in FAIL_STATES:
                     item_scores[cfg.name] = 0.0
                 else:
                     item_scores[cfg.name] = None
@@ -2173,11 +2489,11 @@ def build_comparison_report(
                 "full_score": 1.0,
                 "formula": "PASS=1/1, FAIL=0/1, SKIP=不计分母",
             }
-            for cfg, m in zip(cfgs, maps):
-                r = m[name]
-                if r.status == ST_PASS:
+            for cfg, rm in zip(cfgs, raw_maps):
+                r_raw = rm[raw_name]
+                if r_raw.status == ST_PASS:
                     item_scores[cfg.name] = 1.0
-                elif r.status in (ST_SKIP, ST_SKIP_GATED):
+                elif r_raw.status in (ST_SKIP, ST_SKIP_GATED):
                     item_scores[cfg.name] = None
                 else:
                     item_scores[cfg.name] = 0.0
@@ -2192,7 +2508,7 @@ def build_comparison_report(
             **{st: sum(1 for r in res if r.status == st) for st in ALL_STATES},
             **({ST_SKIP_GATED: gated_c} if (gated_c := sum(1 for r in res if r.status == ST_SKIP_GATED)) else {}),
         }
-        for cfg, res in zip(cfgs, all_res)
+        for cfg, res in zip(cfgs, raw_all_res)
     }
     avg_cpi = {
         cn: (
@@ -2227,18 +2543,24 @@ def build_comparison_report(
     base_mmap = base_cfg.memory_map
     mmap_consistent = all(c.memory_map == base_mmap for c in cfgs)
     suite_counts = {
-        sk: sum(1 for r in all_res[0] if r.suite == sk)
+        sk: sum(1 for r in raw_all_res[0] if r.suite == sk)
         for sk in ("isa", "custom", "bench")
     }
-    bench_names = [r.name for r in all_res[0] if r.suite == "bench"]
-    embench_names = raw_embench_names
+    bench_names = [r.name for r in raw_all_res[0] if r.suite == "bench"]
+    instret_target_names = [
+        n for n in bench_names
+        if raw_maps[0][n].visibility != VIS_HIDDEN and raw_maps[0][n].instret
+    ] or [
+        n for n in raw_order
+        if raw_maps[0][n].visibility != VIS_HIDDEN and raw_maps[0][n].instret
+    ]
     instret_checks: list[dict] = []
-    for cfg, m in zip(cfgs[1:], maps[1:]):
+    for cfg, rm in zip(cfgs[1:], raw_maps[1:]):
         exact_cnt = 0
         compared_cnt = 0
         max_rel_diff = 0.0
-        for bn in bench_names:
-            r0, r1 = maps[0][bn], m[bn]
+        for tn in instret_target_names:
+            r0, r1 = raw_maps[0][tn], rm[tn]
             if r0.status == ST_PASS and r1.status == ST_PASS and r0.instret and r1.instret:
                 compared_cnt += 1
                 if r0.instret == r1.instret:
@@ -2296,7 +2618,7 @@ def build_comparison_report(
         "compiler_policy": "标准榜统一 -O2（消除多编译档位重复计权）；性能极限榜允许不同编译优化方式",
         "bus_protocol_target": "AXI4 (兼容 AXI4-Lite 单拍子集)",
         "standard_isa_classes": list(STANDARD_ISA_CLASSES),
-        "total_programs": len(order),
+        "total_programs": len(raw_order),
         "all_common_pass": len(all_common_names),
         "perf_programs": len(bench_names),
         "suite_counts": suite_counts,
@@ -2313,7 +2635,7 @@ def build_comparison_report(
         "provenance_attestations": {cn: prov_map[cn] for cn in core_names if prov_map[cn] is not None},
         "scoring_formula": {
             "default_weights": {"perf": 0.65, "compliance": 0.25, "code_density": 0.10},
-            "perf_definition": "100 / geomean_perf_cycle_ratio (baseline = 100.0，严格剥离功能短单测，仅基于统一 -O2 性能基准组共同 PASS 交集计算几何平均)",
+            "perf_definition": "100 / geomean_perf_cycle_ratio (baseline = 100.0，严格剥离功能短单测，仅基于统一 -O2 性能基准组共同 PASS 交集计算几何平均，并按计算/控制流/访存/综合四赛道分别汇总)",
             "compliance_definition": "L1 核心功能合规组 (28 项：RV32I 榜 18 项 / RV32IM 榜 27 项 / RV32IMC 榜 28 项含 rv32uc_rvc) 专责认证资格（CERTIFIED=零缺陷正式上榜；DISQUALIFIED=含功能失败，不占正式名次、仅作性能参考）；合规分按兼容集正确率 100 * PASS/(TOTAL-SKIP) 计分",
             "code_density_definition": "100 * geomean(base_text_bytes / core_text_bytes) over common bench workloads",
             "coremark_disclaimer": "CoreMark/MHz 为统一 MMIO 计时下的周期级仿真估算值（标准榜统一 -O2 1 轮，极限榜可选 -Os/-O3，未达 EEMBC ≥10s 官方申报时长要求），仅用于平台内横向对比，非官方认证成绩",
@@ -2324,12 +2646,13 @@ def build_comparison_report(
         sub_indices: list[int],
     ) -> tuple[list[dict], str, int, int, str]:
         """针对给定参评核子集（全榜或单赛道）：
-        1) 性能分 (perf_score) 严格基于性能基准组 (bench = CoreMark + Embench-IoT) 共同 PASS 交集几何平均计算；
-        2) 功能组 (isa + custom) 专责合规认证资格（CERTIFIED 获正式名次，DISQUALIFIED 标为未认证参考并保留性能数据）。
+        1) 性能分 (perf_score) 与四赛道分 (perf_track_scores) 严格基于原始性能基准组共同 PASS 交集几何平均计算；
+        2) 代码密度分 (code_density_score) 基于原始 .text 体积在脱敏裁剪前计算，确保 10% 权重不失真；
+        3) 功能组 (isa + custom) 专责合规认证资格（CERTIFIED 获正式名次，DISQUALIFIED 标为未认证参考并保留性能数据）。
         """
         sub_cfgs = [cfgs[i] for i in sub_indices]
-        sub_res_list = [all_res[i] for i in sub_indices]
-        sub_maps = [maps[i] for i in sub_indices]
+        sub_res_list = [raw_all_res[i] for i in sub_indices]
+        sub_maps = [raw_maps[i] for i in sub_indices]
         sub_base = sub_cfgs[0]
         sub_base_map = sub_maps[0]
 
@@ -2337,7 +2660,7 @@ def build_comparison_report(
         sub_common: list[str] = []
         sub_ratios: dict[str, list[float]] = {c.name: [] for c in sub_cfgs}
         sub_cpis: dict[str, list[float]] = {c.name: [] for c in sub_cfgs}
-        for name in order:
+        for name in raw_order:
             if all(m[name].status == ST_PASS and m[name].cycles for m in sub_maps):
                 sub_common.append(name)
                 bcyc = sub_base_map[name].cycles or 1
@@ -2349,7 +2672,7 @@ def build_comparison_report(
 
         # 严格性能组共同 PASS 交集（优先仅对非 DISQUALIFIED 正式资格核与基线核求交集，
         # 防止仅过 1 题的 DISQUALIFIED 故障核把全榜正常核的交集坍缩为 1 题）
-        perf_order = [n for n in order if sub_maps[0][n].suite in PERF_SUITES]
+        perf_order = [n for n in raw_order if sub_maps[0][n].suite in PERF_SUITES]
         perf_active = [
             idx for idx, m in enumerate(sub_maps)
             if any(m[n].status == ST_PASS and m[n].cycles for n in perf_order)
@@ -2392,11 +2715,12 @@ def build_comparison_report(
                     sub_perf_ratios[c.name].append(r1.cycles / r0.cycles)
 
         perf_basis = "perf_bench" if sub_perf_common else "all_common_fallback"
-        sub_has_hidden = any(sub_maps[0][n].visibility == VIS_HIDDEN for n in order)
+        sub_has_hidden = any(sub_maps[0][n].visibility == VIS_HIDDEN for n in raw_order)
+        track_scores_map, track_details_map = _compute_perf_track_metrics(sub_cfgs, sub_maps, raw_order, cert_map)
 
         def _compute_vis_split(vis_kind: str) -> dict[str, dict]:
             """计算公开集 (public) 或隐藏集 (hidden) 各自的独立得分与通过率，用于排行榜双维展示。"""
-            v_order = [n for n in order if sub_maps[0][n].visibility == vis_kind]
+            v_order = [n for n in raw_order if sub_maps[0][n].visibility == vis_kind]
             if not v_order:
                 return {
                     c.name: {
@@ -2555,14 +2879,6 @@ def build_comparison_report(
             else:
                 perf_score = 0.0
 
-            emb_ratios = []
-            for en in embench_names:
-                r0, r1 = perf_base_map[en], m[en]
-                if r0.status == ST_PASS and r1.status == ST_PASS and r0.cycles and r1.cycles:
-                    emb_ratios.append(r0.cycles / r1.cycles)
-            emb_gm = _geomean(emb_ratios)
-            embench_perf_score = round(100.0 * emb_gm, 1) if emb_gm else None
-
             txt_ratios = []
             for bn in bench_names:
                 r0, r1 = perf_base_map[bn], m[bn]
@@ -2614,7 +2930,8 @@ def build_comparison_report(
                 "perf_basis": perf_basis,
                 "composite_score": composite,
                 "perf_score": perf_score,
-                "embench_perf_score": embench_perf_score,
+                "perf_track_scores": track_scores_map[cn],
+                "perf_track_details": track_details_map[cn],
                 "compliance_score": compliance_score,
                 "code_density_score": code_density_score,
                 "perf_cycle_ratio": gm_perf,
@@ -2765,8 +3082,9 @@ def build_comparison_report(
     )
 
     has_cm3 = any(lb.get("coremark_o3") is not None for lb in leaderboard)
-    has_hidden_any = any(maps[0][n].visibility == VIS_HIDDEN for n in order)
-    vis_summary_map = {c.name: compute_visibility_summary(res) for c, res in zip(cfgs, all_res)}
+    has_hidden_any = any(raw_maps[0][n].visibility == VIS_HIDDEN for n in raw_order)
+    vis_summary_map = {c.name: compute_visibility_summary(res) for c, res in zip(cfgs, raw_all_res)}
+    hidden_perf_summary_map = {c.name: compute_hidden_perf_summary(res) for c, res in zip(cfgs, raw_all_res)}
 
     def _format_lb_row(lb: dict, show_rank: bool = True) -> str:
         if has_cm3:
@@ -2866,7 +3184,7 @@ def build_comparison_report(
         else "表中 `CoreMark/MHz` 为统一 MMIO 计时与统一 `-O2`（1 轮）周期级仿真估算值（未达 EEMBC ≥10s 官方申报时长要求），仅作同平台横向参考，**非官方可申报成绩**。"
     )
     lines.extend([
-        f"- 公平性自动核验：内存映射 6 项全核一致 = **{'✅ PASS' if mmap_consistent else '⚠️ MISMATCH'}** · 性能基准共同 PASS = **{open_perf_common_cnt}/{len(bench_names)} 项**（全体共同 PASS **{len(all_common_names)}/{len(order)} 项**）{same_isa_summary}。",
+        f"- 公平性自动核验：内存映射 6 项全核一致 = **{'✅ PASS' if mmap_consistent else '⚠️ MISMATCH'}** · 性能基准共同 PASS = **{open_perf_common_cnt}/{len(bench_names)} 项**（全体共同 PASS **{len(all_common_names)}/{len(raw_order)} 项**）{same_isa_summary}。",
         f"- **评分口径与满分/标杆说明**：① **功能合规分**（**满分 `100.0 / 100`**，L1 门禁 `RV32I=18项` / `RV32IM·IMC=27项`，每个兼容功能用例 **满分 `1/1`**，全部通过才获 `✅ 正式上榜`）；② **同频速度分**（**参考标杆 `{base_cfg.name} = 100.0 分`**，无硬上限，仅基于性能基准组 `bench` 共同 PASS 交集几何平均计算，超过 `100.0` 即超越基线核）；③ **代码密度分**（**参考标杆 `{base_cfg.name} = 100.0 分`**）；④ **综合分** = `65% × 速度分 + 25% × 合规分 + 10% × 代码密度分`（基线标杆 `100.0`）。",
         "- **功能合规认证与性能打分分离**：L1 功能组（`isa + custom`）专责认证资格——100% 兼容通过授予正式名次（`CERTIFIED`），含功能失败核标为 **⚠️ 未过功能门禁·仅性能参考**（`DISQUALIFIED`，不占正式名次但完整保留实测性能数据）。",
         f"- CoreMark 声明：{cm_policy_note}",
@@ -2883,7 +3201,7 @@ def build_comparison_report(
 
     if has_mixed_ablation:
         lines.extend([
-            f"## 🏆 正式打榜核综合排行榜（标准榜 · 统一 -O2，共同 PASS **{std_common_cnt}/{len(order)}**；权重 65% 速度 + 25% 合规 + 10% 代码密度）",
+            f"## 🏆 正式打榜核综合排行榜（标准榜 · 统一 -O2，共同 PASS **{std_common_cnt}/{len(raw_order)}**；权重 65% 速度 + 25% 合规 + 10% 代码密度）",
             "",
             *lb_hdr,
         ])
@@ -2895,7 +3213,7 @@ def build_comparison_report(
         ab_lb, _, ab_common_cnt, ab_perf_cnt, _ = _compute_leaderboard_subset(ablation_indices)
         lines.extend([
             "",
-            f"## 🔬 同核扩展消融对照表（`role=ablation` 不参与正式核总排名 · 性能交集 **{ab_perf_cnt}/{len(bench_names)}** · 全体交集 **{ab_common_cnt}/{len(order)}**）",
+            f"## 🔬 同核扩展消融对照表（`role=ablation` 不参与正式核总排名 · 性能交集 **{ab_perf_cnt}/{len(bench_names)}** · 全体交集 **{ab_common_cnt}/{len(raw_order)}**）",
             "",
             f"| 角色 | 处理器核 | ISA Profile | Cache 结构 | 综合分 | 同频速度分 | 周期比 (越低越快) | 均值 CPI | {cm_col_hdr} | 合规分 (兼容通过 · 覆盖率) | 代码密度分 | 状态标注 |",
             "| :---: | :--- | :---: | :---: | ---: | ---: | ---: | ---: | :---: | :---: | ---: | :--- |",
@@ -2954,8 +3272,34 @@ def build_comparison_report(
                 for e in tinfo["leaderboard"]
             )
             lines.append(
-                f"- 赛道 **`{trk}`**（{len(tinfo['cores'])} 核 · 赛内共同 PASS **{tinfo['common_pass_count']}/{len(order)}** · 基线 `{tinfo['baseline']}`）：{rank_bits}"
+                f"- 赛道 **`{trk}`**（{len(tinfo['cores'])} 核 · 赛内共同 PASS **{tinfo['common_pass_count']}/{len(raw_order)}** · 基线 `{tinfo['baseline']}`）：{rank_bits}"
             )
+
+    lb_by_name_md = {e["core"]: e for e in leaderboard}
+    has_any_track = any(
+        (lb_by_name_md[c.name].get("perf_track_details") or {}).get(tk, {}).get("total", 0) > 0
+        for c in cfgs
+        for tk in PERF_TRACK_ORDER
+    )
+    if has_any_track:
+        lines.extend([
+            "",
+            f"## 📊 四赛道性能聚合得分（基线 `{open_base_name}` = `100.0` · 对外仅公开赛道聚合，不暴露隐藏单题明细）",
+            "",
+            "| 性能赛道 | 题目数 | " + " | ".join(f"`{c.name}` 得分 / 周期比 (通过)" for c in cfgs) + " |",
+            "| :--- | ---: | " + " | ".join("---:" for _ in cfgs) + " |",
+        ])
+        for tk in PERF_TRACK_ORDER:
+            t_tot = (lb_by_name_md[cfgs[0].name].get("perf_track_details") or {}).get(tk, {}).get("total", 0)
+            if t_tot <= 0:
+                continue
+            t_cells = []
+            for c in cfgs:
+                td = (lb_by_name_md[c.name].get("perf_track_details") or {}).get(tk) or {}
+                sc_s = f"**{td['score']:.1f}**" if td.get("score") is not None else "-"
+                rt_s = f"{td['cycle_ratio']:.2f}x" if td.get("cycle_ratio") is not None else "-"
+                t_cells.append(f"{sc_s} / {rt_s} (`{td.get('pass', 0)}/{td.get('total', t_tot)}`)")
+            lines.append(f"| {PERF_TRACK_LABELS_ZH[tk]} | {t_tot} | " + " | ".join(t_cells) + " |")
 
     lines.extend([
         "",
@@ -2972,7 +3316,7 @@ def build_comparison_report(
             f"`PASS={counts[c.name][ST_PASS]}` / `SKIP={counts[c.name][ST_SKIP]}`"
             + (f" / `GATED={counts[c.name][ST_SKIP_GATED]}`" if counts[c.name].get(ST_SKIP_GATED) else "")
             + f" / `FAIL={sum(counts[c.name].get(st, 0) for st in FAIL_STATES)}`"
-            for c, res in zip(cfgs, all_res)
+            for c, res in zip(cfgs, raw_all_res)
         ) + " |",
         "| 共同 PASS 均值 CPI | " + " | ".join(f"`{avg_cpi[c.name]:.3f}`" if avg_cpi[c.name] else "-" for c in cfgs) + " |",
         f"| 相对 `{base_cfg.name}` 几何平均周期比 | " + " | ".join(
@@ -2980,7 +3324,7 @@ def build_comparison_report(
             for c in cfgs
         ) + " |",
         "",
-        f"## 二、共同 PASS 性能摘要（全体共同 PASS = **{len(all_common_names)} / {len(order)}**，基线 `{base_cfg.name}` = `1.00x`）",
+        f"## 二、共同 PASS 性能摘要（全体共同 PASS = **{len(all_common_names)} / {len(raw_order)}**，基线 `{base_cfg.name}` = `1.00x`）",
         "",
     ])
 
@@ -2991,7 +3335,7 @@ def build_comparison_report(
             gm_all = gm_all_common[cfg.name]
             extra_all = f"；全体 {len(all_common_names)} 项交集为 **{gm_all:.2f}x**" if (len(cfgs) > 2 and gm_all) else ""
             lines.append(
-                f"- `{cfg.name}` vs `{base_cfg.name}`（配对共同 PASS **{len(vals)}/{len(order)}**）："
+                f"- `{cfg.name}` vs `{base_cfg.name}`（配对共同 PASS **{len(vals)}/{len(raw_order)}**）："
                 f"几何平均周期比 **{gm:.2f}x**（范围 `{min(vals):.2f}x ~ {max(vals):.2f}x`{extra_all}）"
             )
             for st_name in ("isa", "custom", "bench"):
@@ -3002,71 +3346,85 @@ def build_comparison_report(
 
     for cm in ("coremark_os", "coremark_o2", "coremark_o3"):
         scores_str = []
-        for cfg, m in zip(cfgs, maps):
-            if cm in m and m[cm].score:
+        for cfg, m in zip(cfgs, sanitized_maps):
+            if cm in m and m[cm].visibility != VIS_HIDDEN and m[cm].score:
                 scores_str.append(f"`{cfg.name}` = **{float(m[cm].score):.3f}**")
         if scores_str:
             iter_note = "ITERATIONS=10" if cm == "coremark_o3" else "ITERATIONS=1"
             lines.append(f"- `{cm}` CoreMark/MHz（仿真估算·非官方，{iter_note}）：" + " vs ".join(scores_str))
 
-    for cfg, res in zip(cfgs, all_res):
-        skipped = [r for r in res if r.status == ST_SKIP]
-        if skipped:
-            names_str = ", ".join(f"`{r.name}` ({r.reason})" for r in skipped)
-            lines.append(f"- `{cfg.name}` 自动跳过不兼容项（{len(skipped)} 项）：{names_str}")
+    for cfg, res in zip(cfgs, raw_all_res):
+        skipped_pub = [r for r in res if r.status == ST_SKIP and r.visibility != VIS_HIDDEN]
+        skipped_hid_cnt = sum(1 for r in res if r.status == ST_SKIP and r.visibility == VIS_HIDDEN)
+        if skipped_pub or skipped_hid_cnt:
+            bits = [f"`{r.name}` ({r.reason})" for r in skipped_pub]
+            if skipped_hid_cnt:
+                bits.append(f"隐藏项 {skipped_hid_cnt} 项")
+            lines.append(
+                f"- `{cfg.name}` 自动跳过不兼容项（{len(skipped_pub) + skipped_hid_cnt} 项）：" + ", ".join(bits)
+            )
 
-    lines.extend(["", "## 三、全量逐程序对比明细（含单项得分与满分/标杆参考）", ""])
-    lines.append(
-        f"> **单项满分/标杆**：功能组（`isa`/`custom`）每项满分 **`1/1`**（`SKIP` 不计分母）；"
-        f"性能组（`bench`）每项以基线核 `{base_cfg.name}` = **`100.0` 分标杆**（`100 × 基线周期 / 被测周期`，无上限，`>100` 即超越基线）。"
+    sec3_title = (
+        "## 三、公开程序逐项对比明细（隐藏性能集已按四赛道聚合，默认不输出单题明细）"
+        if (has_hidden_any and not include_hidden_rows)
+        else "## 三、全量逐程序对比明细（含单项得分与满分/标杆参考）"
     )
-    lines.append("")
-    hdr_cols = ["程序名", "层级"]
-    align_cols = [":---", ":---:"]
-    for cfg in cfgs:
-        hdr_cols.extend([f"`{cfg.name}` 状态", f"`{cfg.name}` 周期", f"`{cfg.name}` CPI"])
-        align_cols.extend([":---:", "---:", "---:"])
-        if cfg.name != base_cfg.name:
-            hdr_cols.append(f"周期比 (`{cfg.name}/{base_cfg.name}`)")
-            align_cols.append("---:")
-    hdr_cols.extend([f"单项得分 / 满分标杆 (`{base_cfg.name}=100` 或 `1/1`)", "专项分 (CoreMark/MHz)"])
-    align_cols.extend(["---:", "---:"])
-    lines.append("| " + " | ".join(hdr_cols) + " |")
-    lines.append("| " + " | ".join(align_cols) + " |")
-
-    for row_obj in rows_json:
-        name = row_obj["name"]
-        r_base = maps[0][name]
-        name_lbl = f"`{name}` 🔒" if r_base.visibility == VIS_HIDDEN else f"`{name}`"
-        row_cells = [name_lbl, f"`{r_base.suite}`"]
-        scores = []
-        item_score_cells = []
-        item_scores = row_obj.get("item_scores") or {}
-        for cfg, m in zip(cfgs, maps):
-            r = m[name]
-            cyc = f"{r.cycles:,}" if r.cycles is not None else "-"
-            cpi = f"{r.cpi:.3f}" if r.cpi is not None else "-"
-            row_cells.extend([f"`{r.status}`", cyc, cpi])
+    lines.extend(["", sec3_title, ""])
+    if rows_json:
+        lines.append(
+            f"> **单项满分/标杆**：功能组（`isa`/`custom`）每项满分 **`1/1`**（`SKIP` 不计分母）；"
+            f"性能组（`bench`）每项以基线核 `{base_cfg.name}` = **`100.0` 分标杆**（`100 × 基线周期 / 被测周期`，无上限，`>100` 即超越基线）。"
+        )
+        lines.append("")
+        hdr_cols = ["程序名", "层级"]
+        align_cols = [":---", ":---:"]
+        for cfg in cfgs:
+            hdr_cols.extend([f"`{cfg.name}` 状态", f"`{cfg.name}` 周期", f"`{cfg.name}` CPI"])
+            align_cols.extend([":---:", "---:", "---:"])
             if cfg.name != base_cfg.name:
-                rt = (r.cycles / r_base.cycles) if (r_base.status == ST_PASS and r.status == ST_PASS and r_base.cycles and r.cycles) else None
-                row_cells.append(f"**{rt:.2f}x**" if rt is not None else "-")
-            scores.append(r.score or "-")
-            sc = item_scores.get(cfg.name)
-            if r_base.suite in PERF_SUITES:
-                item_score_cells.append(f"{sc:.1f}" if sc is not None else "-")
-            else:
-                if sc is None:
-                    item_score_cells.append("SKIP")
-                else:
-                    item_score_cells.append(f"{int(sc)}/1")
-        if r_base.suite in PERF_SUITES:
-            row_cells.append(" / ".join(item_score_cells) + " (标杆 100)")
-        else:
-            row_cells.append(" / ".join(item_score_cells))
-        row_cells.append(" / ".join(scores) if any(s != "-" for s in scores) else "-")
-        lines.append("| " + " | ".join(row_cells) + " |")
+                hdr_cols.append(f"周期比 (`{cfg.name}/{base_cfg.name}`)")
+                align_cols.append("---:")
+        hdr_cols.extend([f"单项得分 / 满分标杆 (`{base_cfg.name}=100` 或 `1/1`)", "专项分 (CoreMark/MHz)"])
+        align_cols.extend(["---:", "---:"])
+        lines.append("| " + " | ".join(hdr_cols) + " |")
+        lines.append("| " + " | ".join(align_cols) + " |")
 
-    flat_all_res = [r for res in all_res for r in res]
+        for row_obj in rows_json:
+            name = row_obj["name"]
+            r_base = sanitized_maps[0][name]
+            name_lbl = f"`{name}` 🔒" if r_base.visibility == VIS_HIDDEN else f"`{name}`"
+            row_cells = [name_lbl, f"`{r_base.suite}`"]
+            scores = []
+            item_score_cells = []
+            item_scores = row_obj.get("item_scores") or {}
+            row_ratios = row_obj.get("cycle_ratios") or {}
+            for cfg, m in zip(cfgs, sanitized_maps):
+                r = m[name]
+                cyc = f"{r.cycles:,}" if r.cycles is not None else "-"
+                cpi = f"{r.cpi:.3f}" if r.cpi is not None else "-"
+                row_cells.extend([f"`{r.status}`", cyc, cpi])
+                if cfg.name != base_cfg.name:
+                    rt = row_ratios.get(cfg.name)
+                    row_cells.append(f"**{rt:.2f}x**" if rt is not None else "-")
+                scores.append(r.score or "-")
+                sc = item_scores.get(cfg.name)
+                if r_base.suite in PERF_SUITES:
+                    item_score_cells.append(f"{sc:.1f}" if sc is not None else "-")
+                else:
+                    if sc is None:
+                        item_score_cells.append("SKIP")
+                    else:
+                        item_score_cells.append(f"{int(sc)}/1")
+            if r_base.suite in PERF_SUITES:
+                row_cells.append(" / ".join(item_score_cells) + " (标杆 100)")
+            else:
+                row_cells.append(" / ".join(item_score_cells))
+            row_cells.append(" / ".join(scores) if any(s != "-" for s in scores) else "-")
+            lines.append("| " + " | ".join(row_cells) + " |")
+    else:
+        lines.append("*本次运行仅含隐藏评测项，对外仅展示上方赛道聚合得分与总榜汇总。*")
+
+    flat_all_res = [r for res in raw_all_res for r in res]
     cmp_tier_summary = compute_tier_summary(flat_all_res)
     fairness_contract["benchmark_tier"] = cmp_tier_summary["effective_tier"]
     fairness_contract["tier_summary"] = cmp_tier_summary
@@ -3076,7 +3434,7 @@ def build_comparison_report(
         "baseline": base_cfg.name,
         "perf_baseline": open_base_name,
         "cores": core_names,
-        "suite_profile": suite_cfg.to_profile_dict(len(order)) if suite_cfg is not None else None,
+        "suite_profile": suite_cfg.to_profile_dict(len(raw_order)) if suite_cfg is not None else None,
         "tier_summary": cmp_tier_summary,
         "common_pass_count": len(all_common_names),
         "all_common_pass_count": len(all_common_names),
@@ -3085,7 +3443,9 @@ def build_comparison_report(
         "perf_basis": open_perf_basis,
         "certifications": cert_map,
         "has_hidden": has_hidden_any,
+        "hidden_rows_omitted": bool(has_hidden_any and not include_hidden_rows),
         "visibility_summary": vis_summary_map,
+        "hidden_perf_summary": hidden_perf_summary_map,
         "func_gates": gate_map,
         "sandbox": sandbox_cfg.to_dict() if sandbox_cfg is not None else {"mode": "none"},
         "pairwise_common_pass": pairwise_common_pass,
@@ -3108,6 +3468,7 @@ def build_comparison_report(
 
 def _deserialize_result(raw: dict) -> TestResult:
     """将 results.json 中的结果字典还原为 TestResult 对象。"""
+    raw_track = raw.get("perf_track")
     return TestResult(
         name=str(raw["name"]),
         suite=str(raw.get("suite", "unknown")),
@@ -3128,6 +3489,7 @@ def _deserialize_result(raw: dict) -> TestResult:
         flush_events=raw.get("flush_events"),
         visibility=str(raw.get("visibility") or VIS_PUBLIC),
         benchmark_tier=str(raw.get("benchmark_tier") or TIER_SHORTENED),
+        perf_track=str(raw_track) if raw_track in VALID_PERF_TRACKS else None,
     )
 
 
@@ -3135,9 +3497,16 @@ def print_terminal_comparison(
     cfgs: list[CoreConfig],
     all_res: list[list[TestResult]],
     cmp_json: dict | None = None,
+    *,
+    include_hidden_rows: bool = False,
 ) -> None:
     base_cfg = cfgs[0]
-    maps = [{r.name: r for r in res} for res in all_res]
+    alias_map = build_hidden_alias_map(
+        [(r.name, r.suite, r.visibility) for res in all_res for r in res]
+    )
+    sanitized_all = [sanitize_results_for_output(res, alias_map=alias_map) for res in all_res]
+    raw_maps = [{r.name: r for r in res} for res in all_res]
+    san_maps = [{r.name: r for r in res} for res in sanitized_all]
     print(f"\n=== LEADERBOARD COMPARISON: {' vs '.join(f'{c.name}[{c.isa_profile}]' for c in cfgs)} (baseline={base_cfg.name}) ===")
     parts = [f"{'Name':<16} {'Suite':<6}"]
     for cfg in cfgs:
@@ -3148,13 +3517,27 @@ def print_terminal_comparison(
 
     all_common = 0
     pair_ratios: dict[str, list[float]] = {c.name: [] for c in cfgs[1:]}
-    for r0 in all_res[0]:
-        name = r0.name
-        r_base = maps[0][name]
-        row_parts = [f"{name:<16} {r0.suite:<6}"]
+    for r0_raw in all_res[0]:
+        raw_name = r0_raw.name
+        r_base_raw = raw_maps[0][raw_name]
+        is_h = r_base_raw.visibility == VIS_HIDDEN
         ok_all = True
-        for cfg, m in zip(cfgs, maps):
-            r = m[name]
+        for cfg, rm in zip(cfgs, raw_maps):
+            r = rm[raw_name]
+            if r.status != ST_PASS or not r.cycles:
+                ok_all = False
+            if cfg.name != base_cfg.name and r_base_raw.status == ST_PASS and r.status == ST_PASS and r_base_raw.cycles and r.cycles:
+                pair_ratios[cfg.name].append(r.cycles / r_base_raw.cycles)
+        if ok_all:
+            all_common += 1
+        if is_h and not include_hidden_rows:
+            continue
+        disp_name = alias_map.get(raw_name, raw_name) if is_h else raw_name
+        r_base_s = san_maps[0][disp_name]
+        row_parts = [f"{disp_name:<16} {r_base_s.suite:<6}"]
+        for cfg, sm, rm in zip(cfgs, san_maps, raw_maps):
+            r = sm[disp_name]
+            r_raw = rm[raw_name]
             if r.status == ST_PASS:
                 st_short = "PASS"
             elif r.status == ST_SKIP:
@@ -3165,20 +3548,14 @@ def print_terminal_comparison(
                 st_short = r.status[:10]
             cyc = f"{r.cycles}" if r.cycles is not None else "-"
             cpi = f"{r.cpi:.3f}" if r.cpi is not None else "-"
-            if r.status != ST_PASS or not r.cycles:
-                ok_all = False
             if cfg.name == base_cfg.name:
                 row_parts.append(f"{st_short:<10} {cyc:>10} {cpi:>6}")
             else:
-                if r_base.status == ST_PASS and r.status == ST_PASS and r_base.cycles and r.cycles:
-                    rt = r.cycles / r_base.cycles
-                    pair_ratios[cfg.name].append(rt)
-                    rat = f"{rt:.2f}x"
+                if r_base_raw.status == ST_PASS and r_raw.status == ST_PASS and r_base_raw.cycles and r_raw.cycles:
+                    rat = f"{r_raw.cycles / r_base_raw.cycles:.2f}x"
                 else:
                     rat = "-"
                 row_parts.append(f"{st_short:<10} {cyc:>10} {cpi:>6} {rat:>6}")
-        if ok_all:
-            all_common += 1
         print(" | ".join(row_parts))
 
     print("-" * len(hdr))
@@ -3373,6 +3750,11 @@ def main(argv: list[str] | None = None) -> int:
         choices=("contestant", "maintainer"),
         default="contestant",
         help="自动生成的 HTML 报告视角：contestant=默认极简参赛者视角（不含静态覆盖热力图与动态画像）；maintainer=维护者完整分析视角",
+    )
+    ap.add_argument(
+        "--include-hidden-rows",
+        action="store_true",
+        help="仅限本地维护者调试：在输出报告中附带经加盐匿名化与指纹剥离后的隐藏逐题行（默认关闭，对外仅输出四赛道聚合；CI 严禁启用）",
     )
     ap.add_argument(
         "--sandbox",
@@ -3760,7 +4142,17 @@ def main(argv: list[str] | None = None) -> int:
         rerun_targets = list(
             dict.fromkeys(r.name for r in prev_results if r.status in (*FAIL_STATES, ST_SKIP_GATED))
         )
-        if not rerun_targets:
+        prev_hid_summary = prev_data.get("hidden_perf_summary") if isinstance(prev_data.get("hidden_perf_summary"), dict) else {}
+        prev_vis_hid = (prev_data.get("visibility_summary") or {}).get("hidden") if isinstance(prev_data.get("visibility_summary"), dict) else {}
+        prev_has_omitted_hid_bad = (
+            not any(r.visibility == VIS_HIDDEN for r in prev_results)
+            and (
+                (prev_hid_summary.get("fail") or 0) > 0
+                or (prev_hid_summary.get("gated") or 0) > 0
+                or (prev_vis_hid.get("fail") or 0) > 0
+            )
+        )
+        if not rerun_targets and not prev_has_omitted_hid_bad:
             c_pass = sum(1 for r in prev_results if r.status == ST_PASS)
             c_skip = sum(1 for r in prev_results if r.status == ST_SKIP)
             print(
@@ -3770,10 +4162,6 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         kept_cnt = len(prev_results) - len(rerun_targets)
-        print(
-            f"[INFO] --rerun-failed 从 {safe_rel(prev_json_path)} 检出 {len(rerun_targets)} 项待重跑用例: "
-            f"{', '.join(rerun_targets)}（保留原有 {kept_cnt} 项 PASS/SKIP 结果）"
-        )
         task_map = {doc["name"]: (yp, doc) for yp, doc in all_valid_tasks}
         all_alias_map = build_hidden_alias_map(
             [(doc["name"], doc["suite"], str(doc.get("visibility") or VIS_PUBLIC)) for _, doc in all_valid_tasks]
@@ -3792,6 +4180,25 @@ def main(argv: list[str] | None = None) -> int:
                 rerun_schema_errs.append(schema_err_map[tn])
             else:
                 missing_names.append(tn)
+        if prev_has_omitted_hid_bad:
+            failed_tracks = set(prev_hid_summary.get("failed_tracks") or [])
+            hid_candidates = [
+                (yp, doc)
+                for yp, doc in all_valid_tasks
+                if str(doc.get("visibility") or VIS_PUBLIC) == VIS_HIDDEN
+                and (not failed_tracks or (str(doc.get("perf_track") or "other") in failed_tracks))
+            ]
+            if not hid_candidates:
+                print(
+                    "[ERROR] 原报告包含已裁剪的隐藏失败项，但当前未通过 --extra-bench-dir 挂载隐藏测试集，无法重跑。",
+                    file=sys.stderr,
+                )
+                return 1
+            seen_real = {doc["name"] for _, doc in rerun_tasks}
+            for yp, doc in hid_candidates:
+                if doc["name"] not in seen_real:
+                    rerun_tasks.append((yp, doc))
+                    seen_real.add(doc["name"])
         if missing_names:
             print(
                 f"[ERROR] 以下待重跑用例在 {args.bench_dir} 中未找到: {missing_names}"
@@ -3799,6 +4206,10 @@ def main(argv: list[str] | None = None) -> int:
                 file=sys.stderr,
             )
             return 1
+        print(
+            f"[INFO] --rerun-failed 从 {safe_rel(prev_json_path)} 检出 {len(rerun_tasks) + len(rerun_schema_errs)} 项待重跑任务"
+            f"（保留原有 {kept_cnt} 项 PASS/SKIP 结果）"
+        )
 
         if args.out_root is not None:
             out_root = args.out_root.resolve()
@@ -3848,7 +4259,9 @@ def main(argv: list[str] | None = None) -> int:
             opt_override=args.opt_override,
             sandbox_cfg=sandbox_cfg,
         )
-        print_terminal_summary(core_cfg, rerun_res, rerun_wall, gate_info=rerun_gate)
+        print_terminal_summary(
+            core_cfg, rerun_res, rerun_wall, gate_info=rerun_gate, include_hidden_rows=args.include_hidden_rows
+        )
 
         sanitized_rerun_res = [
             sanitize_result_for_output(nr, alias_name=all_alias_map.get(nr.name))
@@ -3859,13 +4272,22 @@ def main(argv: list[str] | None = None) -> int:
             merged_map[nr.name] = nr
         merged_results = sorted(merged_map.values(), key=lambda r: (SUITE_ORDER.get(r.suite, 99), r.name))
 
-        recovered = [nr.name for nr in sanitized_rerun_res if nr.status in (ST_PASS, ST_SKIP)]
-        still_bad = [r.name for r in merged_results if r.status in (*FAIL_STATES, ST_SKIP_GATED)]
+        recovered = [
+            nr.name for nr in sanitized_rerun_res
+            if nr.status in (ST_PASS, ST_SKIP) and (args.include_hidden_rows or nr.visibility != VIS_HIDDEN)
+        ]
+        still_bad = [
+            r.name for r in merged_results
+            if r.status in (*FAIL_STATES, ST_SKIP_GATED) and (args.include_hidden_rows or r.visibility != VIS_HIDDEN)
+        ]
+        any_still_bad = any(r.status in (*FAIL_STATES, ST_SKIP_GATED) for r in merged_results)
         prev_wall = float(prev_data.get("total_wall_s") or 0.0)
         rerun_summary = {
             "source_json": safe_rel(prev_json_path),
-            "rerun_count": len(rerun_targets),
-            "rerun_tests": rerun_targets,
+            "rerun_count": len(rerun_res),
+            "rerun_tests": [
+                nr.name for nr in sanitized_rerun_res if (args.include_hidden_rows or nr.visibility != VIS_HIDDEN)
+            ],
             "recovered_tests": recovered,
             "remaining_failed_tests": still_bad,
             "rerun_wall_s": round(rerun_wall, 2),
@@ -3891,9 +4313,10 @@ def main(argv: list[str] | None = None) -> int:
             gate_info=merged_gate,
             rerun_summary=rerun_summary,
             sandbox_cfg=sandbox_cfg,
+            include_hidden_rows=args.include_hidden_rows,
         )
         m_counts = {st: sum(1 for r in merged_results if r.status == st) for st in ALL_STATES}
-        m_cert = evaluate_certification(merged_results, gate_info=merged_gate)
+        m_cert = evaluate_certification(merged_results, gate_info=merged_gate, include_hidden_rows=args.include_hidden_rows)
         print(
             f"\n[ OK ] 合并刷新完成 ({safe_rel(json_path)}): TOTAL={len(merged_results)} | "
             f"PASS={m_counts[ST_PASS]} SKIP={m_counts[ST_SKIP]} RECOVERED={len(recovered)} "
@@ -3923,7 +4346,7 @@ def main(argv: list[str] | None = None) -> int:
                 audience=args.report_audience,
             )
             print(f"[ OK ] 可视化报告已同步刷新: {safe_rel(html_out)}")
-        return 0 if not still_bad else 1
+        return 0 if not any_still_bad else 1
 
     # 多核横向对比 / 打榜模式（支持 2..N 核及 --compare all）
     if args.compare:
@@ -3981,13 +4404,16 @@ def main(argv: list[str] | None = None) -> int:
                     opt_override=args.opt_override,
                     sandbox_cfg=sandbox_cfg,
                 )
-                print_terminal_summary(core_cfg, results, total_wall, gate_info=gate_info)
+                print_terminal_summary(
+                    core_cfg, results, total_wall, gate_info=gate_info, include_hidden_rows=args.include_hidden_rows
+                )
                 write_outputs(
                     results, core_cfg, total_wall,
                     out_root / "results.json", out_root / "summary.csv", out_root / "summary.md",
                     suite_cfg=suite_cfg,
                     gate_info=gate_info,
                     sandbox_cfg=sandbox_cfg,
+                    include_hidden_rows=args.include_hidden_rows,
                 )
                 bad = [r for r in results if r.status not in (ST_PASS, ST_SKIP)]
                 return 0 if not bad else 1
@@ -4025,7 +4451,9 @@ def main(argv: list[str] | None = None) -> int:
                 opt_override=args.opt_override,
                 sandbox_cfg=sandbox_cfg,
             )
-            print_terminal_summary(cfg, res, wall, gate_info=ginfo)
+            print_terminal_summary(
+                cfg, res, wall, gate_info=ginfo, include_hidden_rows=args.include_hidden_rows
+            )
             write_outputs(
                 res,
                 cfg,
@@ -4036,6 +4464,7 @@ def main(argv: list[str] | None = None) -> int:
                 suite_cfg=suite_cfg,
                 gate_info=ginfo,
                 sandbox_cfg=sandbox_cfg,
+                include_hidden_rows=args.include_hidden_rows,
             )
             if args.provenance:
                 try:
@@ -4055,9 +4484,16 @@ def main(argv: list[str] | None = None) -> int:
                 any_bad = True
 
         md_text, cmp_json = build_comparison_report(
-            cfgs, all_res, suite_cfg=suite_cfg, gate_infos=all_gates, sandbox_cfg=sandbox_cfg
+            cfgs,
+            all_res,
+            suite_cfg=suite_cfg,
+            gate_infos=all_gates,
+            sandbox_cfg=sandbox_cfg,
+            include_hidden_rows=args.include_hidden_rows,
         )
-        print_terminal_comparison(cfgs, all_res, cmp_json=cmp_json)
+        print_terminal_comparison(
+            cfgs, all_res, cmp_json=cmp_json, include_hidden_rows=args.include_hidden_rows
+        )
 
         stem = (
             f"compare_{'_vs_'.join(c.name for c in cfgs)}"
@@ -4144,7 +4580,9 @@ def main(argv: list[str] | None = None) -> int:
         opt_override=args.opt_override,
         sandbox_cfg=sandbox_cfg,
     )
-    print_terminal_summary(core_cfg, results, total_wall, gate_info=gate_info)
+    print_terminal_summary(
+        core_cfg, results, total_wall, gate_info=gate_info, include_hidden_rows=args.include_hidden_rows
+    )
     write_outputs(
         results,
         core_cfg,
@@ -4155,6 +4593,7 @@ def main(argv: list[str] | None = None) -> int:
         suite_cfg=suite_cfg,
         gate_info=gate_info,
         sandbox_cfg=sandbox_cfg,
+        include_hidden_rows=args.include_hidden_rows,
     )
     if args.provenance:
         try:

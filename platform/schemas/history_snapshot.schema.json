@@ -30,7 +30,7 @@
   "additionalProperties": false,
   "properties": {
     "schema_version": {
-      "const": 1
+      "enum": [1, 2]
     },
     "snapshot_id": {
       "type": "string",
@@ -239,7 +239,6 @@
         "gate_blocked",
         "composite_score",
         "perf_score",
-        "embench_perf_score",
         "compliance_score",
         "code_density_score",
         "cycle_ratio",
@@ -273,6 +272,17 @@
         "composite_score": { "type": ["number", "null"], "minimum": 0 },
         "perf_score": { "type": ["number", "null"], "minimum": 0 },
         "embench_perf_score": { "type": ["number", "null"], "minimum": 0 },
+        "perf_track_scores": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "description": "可选：四赛道性能聚合得分（compute / control / memory / composite，相对基线标杆 100.0）",
+          "properties": {
+            "compute": { "type": ["number", "null"], "minimum": 0 },
+            "control": { "type": ["number", "null"], "minimum": 0 },
+            "memory": { "type": ["number", "null"], "minimum": 0 },
+            "composite": { "type": ["number", "null"], "minimum": 0 }
+          }
+        },
         "compliance_score": { "type": ["number", "null"], "minimum": 0, "maximum": 100 },
         "code_density_score": { "type": ["number", "null"], "minimum": 0 },
         "cycle_ratio": { "type": ["number", "null"], "exclusiveMinimum": 0 },

@@ -61,7 +61,9 @@ CORES_DIR = REPO_ROOT / "cores"
 HISTORY_SCHEMA_PATH = SCHEMAS_DIR / "history_snapshot.schema.json"
 DEFAULT_HISTORY_PATH = REPO_ROOT / "history" / "leaderboard_history.jsonl"
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
+SUPPORTED_SCHEMA_VERSIONS = (1, 2)
+PERF_TRACK_ORDER = ("compute", "control", "memory", "composite")
 DEFAULT_CYCLE_THRESHOLD_PCT = 2.0
 
 ST_PASS = "PASS"
@@ -106,6 +108,10 @@ ALLOWED_TEST_METRIC_KEYS = frozenset({
 TREND_METRICS: list[dict[str, Any]] = [
     {"key": "composite_score", "label": "综合分", "unit": "分", "higher_is_better": True},
     {"key": "perf_score", "label": "同频速度分", "unit": "分", "higher_is_better": True},
+    {"key": "track_compute", "label": "计算赛道分", "unit": "分", "higher_is_better": True},
+    {"key": "track_control", "label": "控制流赛道分", "unit": "分", "higher_is_better": True},
+    {"key": "track_memory", "label": "访存赛道分", "unit": "分", "higher_is_better": True},
+    {"key": "track_composite", "label": "综合赛道分", "unit": "分", "higher_is_better": True},
     {"key": "compliance_score", "label": "功能合规分", "unit": "分", "higher_is_better": True},
     {"key": "code_density_score", "label": "代码密度分", "unit": "分", "higher_is_better": True},
     {"key": "public_score", "label": "公开集综合分", "unit": "分", "higher_is_better": True},
@@ -517,8 +523,8 @@ def validate_snapshot_doc(doc: dict[str, Any], *, require_jsonschema: bool = Fal
         for req in ("schema_version", "snapshot_id", "recorded_at", "mode", "board", "cores", "tests", "record_sha256"):
             if req not in doc:
                 errs.append(f"<root>: missing required key {req!r}")
-        if doc.get("schema_version") != SCHEMA_VERSION:
-            errs.append(f"schema_version: expected {SCHEMA_VERSION}")
+        if doc.get("schema_version") not in SUPPORTED_SCHEMA_VERSIONS:
+            errs.append(f"schema_version: expected one of {SUPPORTED_SCHEMA_VERSIONS}")
         return errs
 
     errors = sorted(validator.iter_errors(doc), key=lambda e: list(e.path))
@@ -575,7 +581,20 @@ def _sanitize_test_metric(
     return metric
 
 
-_HIDDEN_ALIAS_RE = re.compile(r"^hidden_(?:perf|func)_\d{2,}$")
+_HIDDEN_ALIAS_RE = re.compile(r"^hidden_(?:perf|func)_(?:\d{2,}|[0-9a-f]{8})$")
+
+
+def _normalize_perf_track_scores(raw: Any) -> dict[str, float | None] | None:
+    if not isinstance(raw, dict):
+        return None
+    out: dict[str, float | None] = {}
+    any_val = False
+    for tk in PERF_TRACK_ORDER:
+        v = _to_float_or_none(raw.get(tk), min_val=0.0, digits=2)
+        out[tk] = v
+        if v is not None:
+            any_val = True
+    return out if any_val else None
 
 
 def _build_hidden_alias_map(items: list[tuple[str, str, str]]) -> dict[str, str]:
@@ -696,17 +715,17 @@ def _normalize_compare_snapshot(
     fc = data.get("fairness_contract") or {}
     sp = data.get("suite_profile") or {}
 
-    # 提取脱敏后的逐程序测试指标（防御性对隐藏题名做严格盲测匿名化）
+    # 提取脱敏后的逐程序测试指标（仅持久化公开用例；隐藏用例绝不落盘单题明细，仅保留双维与四赛道聚合统计）
     tests_by_core: dict[str, dict[str, dict[str, Any]]] = {cn: {} for cn in core_names}
+    raw_hid_tallies: dict[str, dict[str, int]] = {cn: {"total": 0, "pass": 0, "fail": 0, "skip": 0, "gated": 0} for cn in core_names}
     row_names: set[str] = set()
     any_hidden_row = bool(data.get("has_hidden", False))
 
-    alias_inputs: list[tuple[str, str, str]] = []
     for row in rows:
         if not isinstance(row, dict) or not row.get("name"):
             continue
-        rn = str(row["name"])
-        rs = str(row.get("suite") or "custom")
+        raw_tname = str(row["name"])
+        r_suite = str(row.get("suite") or "custom")
         r_is_h = str(row.get("visibility") or "").lower() == "hidden" or any(
             isinstance(row.get(cn), dict)
             and (
@@ -715,29 +734,29 @@ def _normalize_compare_snapshot(
             )
             for cn in core_names
         )
-        alias_inputs.append((rn, rs, "hidden" if r_is_h else "public"))
-    hidden_alias_map = _build_hidden_alias_map(alias_inputs)
-
-    for row in rows:
-        if not isinstance(row, dict) or not row.get("name"):
-            continue
-        raw_tname = str(row["name"])
-        r_suite = str(row.get("suite") or "custom")
-        row_vis = "hidden" if (
-            str(row.get("visibility") or "").lower() == "hidden"
-            or raw_tname in hidden_alias_map
-        ) else None
-        tname = hidden_alias_map.get(raw_tname, raw_tname) if row_vis == "hidden" else raw_tname
-        row_names.add(tname)
-        if row_vis == "hidden":
+        if r_is_h:
             any_hidden_row = True
+            for cn in core_names:
+                raw_item = row.get(cn)
+                if isinstance(raw_item, dict):
+                    metric = _sanitize_test_metric(raw_item, fallback_suite=r_suite, forced_visibility="hidden")
+                    raw_hid_tallies[cn]["total"] += 1
+                    st = metric["status"]
+                    if st == ST_PASS:
+                        raw_hid_tallies[cn]["pass"] += 1
+                    elif st == ST_SKIP:
+                        raw_hid_tallies[cn]["skip"] += 1
+                    elif st == ST_SKIP_GATED:
+                        raw_hid_tallies[cn]["gated"] += 1
+                    elif st in FAIL_STATES:
+                        raw_hid_tallies[cn]["fail"] += 1
+            continue
+        row_names.add(raw_tname)
         for cn in core_names:
             raw_item = row.get(cn)
             if isinstance(raw_item, dict):
-                metric = _sanitize_test_metric(raw_item, fallback_suite=r_suite, forced_visibility=row_vis)
-                if metric["visibility"] == "hidden":
-                    any_hidden_row = True
-                tests_by_core[cn][tname] = metric
+                metric = _sanitize_test_metric(raw_item, fallback_suite=r_suite, forced_visibility="public")
+                tests_by_core[cn][raw_tname] = metric
 
     # 优先依据 leaderboard 字段提取核心汇总（保留排名顺序），兼容缺省 leaderboard 的旧版 compare JSON
     lb_entries = data.get("leaderboard") or []
@@ -832,13 +851,13 @@ def _normalize_compare_snapshot(
         if hid_total is None:
             hid_total = _to_int_or_none(hid_bucket.get("total"))
         if hid_total is None:
-            hid_total = sum(1 for m in tmap.values() if m["visibility"] == "hidden")
+            hid_total = raw_hid_tallies[cn]["total"]
 
         hid_pass = _to_int_or_none(lb.get("hidden_pass_count"))
         if hid_pass is None:
             hid_pass = _to_int_or_none(hid_bucket.get("pass"))
         if hid_pass is None:
-            hid_pass = sum(1 for m in tmap.values() if m["visibility"] == "hidden" and m["status"] == ST_PASS)
+            hid_pass = raw_hid_tallies[cn]["pass"]
 
         core_has_hidden = bool(lb.get("has_hidden", vis_sum.get("has_hidden", hid_total > 0 or any_hidden_row)))
         if hid_total > 0:
@@ -898,7 +917,7 @@ def _normalize_compare_snapshot(
             "gate_blocked": gate_blocked,
             "composite_score": _to_float_or_none(lb.get("composite_score"), min_val=0.0, digits=2),
             "perf_score": _to_float_or_none(lb.get("perf_score"), min_val=0.0, digits=2),
-            "embench_perf_score": _to_float_or_none(lb.get("embench_perf_score"), min_val=0.0, digits=2),
+            "perf_track_scores": _normalize_perf_track_scores(lb.get("perf_track_scores")),
             "compliance_score": _to_float_or_none(lb.get("compliance_score"), min_val=0.0, max_val=100.0, digits=2),
             "code_density_score": _to_float_or_none(lb.get("code_density_score"), min_val=0.0, digits=2),
             "cycle_ratio": _to_float_or_none(
@@ -1039,37 +1058,45 @@ def _normalize_single_snapshot(
     pass_cpis: list[float] = []
     any_hidden = bool((data.get("visibility_summary") or {}).get("has_hidden", False))
 
-    alias_inputs_s: list[tuple[str, str, str]] = []
-    for raw in results:
-        if not isinstance(raw, dict) or not raw.get("name"):
-            continue
-        rn = str(raw["name"])
-        rs = str(raw.get("suite") or "custom")
-        r_is_h = (
-            str(raw.get("visibility") or "").strip().lower() == "hidden"
-            or str(raw.get("rel_dir") or "").startswith("<hidden>")
-        )
-        alias_inputs_s.append((rn, rs, "hidden" if r_is_h else "public"))
-    hidden_alias_s = _build_hidden_alias_map(alias_inputs_s)
-
+    hid_raw_items: list[dict[str, Any]] = []
     for raw in results:
         if not isinstance(raw, dict) or not raw.get("name"):
             continue
         raw_tname = str(raw["name"])
         metric = _sanitize_test_metric(raw)
-        tname = hidden_alias_s.get(raw_tname, raw_tname) if metric["visibility"] == "hidden" else raw_tname
-        row_names.add(tname)
-        tmap[tname] = metric
         if metric["visibility"] == "hidden":
             any_hidden = True
+            hid_raw_items.append(metric)
+            continue
+        row_names.add(raw_tname)
+        tmap[raw_tname] = metric
         if metric["status"] == ST_PASS and metric["cpi"] is not None and metric["cpi"] > 0:
             pass_cpis.append(metric["cpi"])
 
-    pass_cnt = sum(1 for m in tmap.values() if m["status"] == ST_PASS)
-    skip_cnt = sum(1 for m in tmap.values() if m["status"] == ST_SKIP)
-    gated_cnt = sum(1 for m in tmap.values() if m["status"] == ST_SKIP_GATED)
-    fail_cnt = sum(1 for m in tmap.values() if m["status"] in FAIL_STATES)
-    total_cnt = len(tmap)
+    raw_counts = data.get("counts") if isinstance(data.get("counts"), dict) else {}
+    vis_sum = data.get("visibility_summary") if isinstance(data.get("visibility_summary"), dict) else {}
+    hid_perf_sum = data.get("hidden_perf_summary") if isinstance(data.get("hidden_perf_summary"), dict) else {}
+    pub_b = vis_sum.get("public") if isinstance(vis_sum.get("public"), dict) else {}
+    hid_b = vis_sum.get("hidden") if isinstance(vis_sum.get("hidden"), dict) else {}
+
+    all_local = list(tmap.values()) + hid_raw_items
+    pass_cnt = _to_int_or_none(raw_counts.get(ST_PASS))
+    if pass_cnt is None:
+        pass_cnt = sum(1 for m in all_local if m["status"] == ST_PASS)
+    skip_cnt = _to_int_or_none(raw_counts.get(ST_SKIP))
+    if skip_cnt is None:
+        skip_cnt = sum(1 for m in all_local if m["status"] == ST_SKIP)
+    gated_cnt = _to_int_or_none(raw_counts.get(ST_SKIP_GATED))
+    if gated_cnt is None:
+        gated_cnt = sum(1 for m in all_local if m["status"] == ST_SKIP_GATED)
+    fail_cnt = (
+        sum(_to_int_or_none(raw_counts.get(st)) or 0 for st in FAIL_STATES)
+        if raw_counts
+        else sum(1 for m in all_local if m["status"] in FAIL_STATES)
+    )
+    total_cnt = pass_cnt + fail_cnt + skip_cnt + gated_cnt
+    if total_cnt == 0 and all_local:
+        total_cnt = len(all_local)
     compat_denom = total_cnt - skip_cnt - gated_cnt
     compat_rate = round(100.0 * pass_cnt / compat_denom, 1) if compat_denom > 0 else None
     full_rate = round(100.0 * pass_cnt / total_cnt, 1) if total_cnt > 0 else None
@@ -1090,22 +1117,21 @@ def _normalize_single_snapshot(
     cm3 = _to_float_or_none((tmap.get("coremark_o3") or {}).get("score"), min_val=0.0, digits=4)
 
     # 公开/隐藏统计
-    vis_sum = data.get("visibility_summary") if isinstance(data.get("visibility_summary"), dict) else {}
-    pub_b = vis_sum.get("public") if isinstance(vis_sum.get("public"), dict) else {}
-    hid_b = vis_sum.get("hidden") if isinstance(vis_sum.get("hidden"), dict) else {}
-
     pub_items = [m for m in tmap.values() if m["visibility"] == "public"]
-    hid_items = [m for m in tmap.values() if m["visibility"] == "hidden"]
     pub_total = _to_int_or_none(pub_b.get("total"))
     pub_total = len(pub_items) if pub_total is None else pub_total
     pub_pass = _to_int_or_none(pub_b.get("pass"))
     pub_pass = sum(1 for m in pub_items if m["status"] == ST_PASS) if pub_pass is None else pub_pass
 
     hid_total = _to_int_or_none(hid_b.get("total"))
-    hid_total = len(hid_items) if hid_total is None else hid_total
+    if hid_total is None:
+        hid_total = _to_int_or_none(hid_perf_sum.get("total"))
+    hid_total = len(hid_raw_items) if hid_total is None else hid_total
     hid_pass = _to_int_or_none(hid_b.get("pass"))
-    hid_pass = sum(1 for m in hid_items if m["status"] == ST_PASS) if hid_pass is None else hid_pass
-    if hid_total > 0:
+    if hid_pass is None:
+        hid_pass = _to_int_or_none(hid_perf_sum.get("pass"))
+    hid_pass = sum(1 for m in hid_raw_items if m["status"] == ST_PASS) if hid_pass is None else hid_pass
+    if hid_total > 0 or bool(hid_perf_sum.get("has_hidden")):
         any_hidden = True
 
     def _bucket_comp(items: list[dict[str, Any]]) -> float | None:
@@ -1120,8 +1146,10 @@ def _normalize_single_snapshot(
     if pub_comp is None:
         pub_comp = _bucket_comp(pub_items)
     hid_comp = _to_float_or_none(hid_b.get("compat_pass_rate_pct"), min_val=0.0, max_val=100.0, digits=2)
+    if hid_comp is None:
+        hid_comp = _to_float_or_none(hid_perf_sum.get("compat_pass_rate_pct"), min_val=0.0, max_val=100.0, digits=2)
     if hid_comp is None and any_hidden:
-        hid_comp = _bucket_comp(hid_items)
+        hid_comp = _bucket_comp(hid_raw_items)
 
     exts = data.get("core_isa") or (ymeta.get("isa") or {}).get("extensions") or []
     xlen = _to_int_or_none(data.get("xlen") or (ymeta.get("isa") or {}).get("xlen")) or 32
@@ -1164,7 +1192,7 @@ def _normalize_single_snapshot(
         "gate_blocked": gate_blocked,
         "composite_score": None,
         "perf_score": None,
-        "embench_perf_score": None,
+        "perf_track_scores": None,
         "compliance_score": compliance_score,
         "code_density_score": None,
         "cycle_ratio": None,
@@ -1762,6 +1790,7 @@ def extract_trends(
             prov = c.get("provenance") or {}
             up_commit = prov.get("upstream_commit")
 
+            pts_map = c.get("perf_track_scores") if isinstance(c.get("perf_track_scores"), dict) else {}
             series_by_core.setdefault(cn, []).append({
                 "snapshot_id": rec["snapshot_id"],
                 "recorded_at": rec["recorded_at"],
@@ -1781,6 +1810,10 @@ def extract_trends(
                 "certification": c.get("certification"),
                 "composite_score": c.get("composite_score"),
                 "perf_score": c.get("perf_score"),
+                "track_compute": pts_map.get("compute"),
+                "track_control": pts_map.get("control"),
+                "track_memory": pts_map.get("memory"),
+                "track_composite": pts_map.get("composite"),
                 "compliance_score": c.get("compliance_score"),
                 "code_density_score": c.get("code_density_score"),
                 "public_score": vis.get("public_score"),
@@ -2044,6 +2077,16 @@ def diff_snapshots(
             "code_density_score": _metric_delta(ca.get("code_density_score") if ca else None, cb.get("code_density_score") if cb else None, digits=2),
             "public_score": _metric_delta(va.get("public_score"), vb.get("public_score"), digits=2),
             "hidden_score": _metric_delta(va.get("hidden_score"), vb.get("hidden_score"), digits=2),
+            "hidden_pass_count": _metric_delta(va.get("hidden_pass_count"), vb.get("hidden_pass_count"), digits=0),
+            "perf_track_scores": {
+                tk: _metric_delta(
+                    (ca.get("perf_track_scores") or {}).get(tk) if ca else None,
+                    (cb.get("perf_track_scores") or {}).get(tk) if cb else None,
+                    digits=2,
+                    with_pct=True,
+                )
+                for tk in PERF_TRACK_ORDER
+            },
             "avg_cpi": _metric_delta(ca.get("avg_cpi") if ca else None, cb.get("avg_cpi") if cb else None, digits=3, with_pct=True),
             "cycle_ratio": _metric_delta(ca.get("cycle_ratio") if ca else None, cb.get("cycle_ratio") if cb else None, digits=4, with_pct=True),
             "coremark_o2": _metric_delta(ca.get("coremark_o2") if ca else None, cb.get("coremark_o2") if cb else None, digits=4, with_pct=True),
@@ -2223,9 +2266,19 @@ def diff_snapshots(
         added_tests_total += len(added_tests)
         removed_tests_total += len(removed_tests)
 
-    # 综合判定
-    has_hard_regression = status_reg_total > 0 or cert_regressions_total > 0 or perf_fail_breach
-    has_improvement = status_fix_total > 0 or cert_recoveries_total > 0 or perf_imp_total > 0
+    # 综合判定（含隐藏集通过数回退，防止裁剪隐藏单题行后漏报隐藏回归）
+    hidden_pass_regressed = any(
+        (cd.get("hidden_pass_count") or {}).get("delta") is not None
+        and (cd["hidden_pass_count"]["delta"] < 0)
+        for cd in core_diffs
+    )
+    hidden_pass_recovered = any(
+        (cd.get("hidden_pass_count") or {}).get("delta") is not None
+        and (cd["hidden_pass_count"]["delta"] > 0)
+        for cd in core_diffs
+    )
+    has_hard_regression = status_reg_total > 0 or cert_regressions_total > 0 or perf_fail_breach or hidden_pass_regressed
+    has_improvement = status_fix_total > 0 or cert_recoveries_total > 0 or perf_imp_total > 0 or hidden_pass_recovered
     if has_hard_regression or (perf_reg_total > 0 and not has_improvement):
         verdict = "REGRESSION"
     elif perf_reg_total > 0 and has_improvement:

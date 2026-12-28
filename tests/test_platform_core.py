@@ -1953,6 +1953,44 @@ class TestAntiCheatAndPRPolicy(unittest.TestCase):
             )
         )
 
+        # 5) 支持单题 measure_region 声明合法初始化/停表后校验预算，同时仍拦截超比例延迟起表与提前停表
+        heavy_setup_tel = runner.parse_host_timer_telemetry(
+            "Executed cycles: 5800000\nHost timer reads: count=2 span=4700000 samples=640000,5340000\n"
+        )
+        self.assertIsNotNone(
+            runner.verify_host_timer_integrity(4700000, heavy_setup_tel, "mmio_timer", suite="bench")
+        )
+        self.assertIsNone(
+            runner.verify_host_timer_integrity(
+                4700000,
+                heavy_setup_tel,
+                "mmio_timer",
+                suite="bench",
+                max_pre_cycles=2_000_000,
+                max_post_cycles=2_000_000,
+                max_pre_ratio=0.30,
+                max_post_ratio=0.30,
+                max_overhead_ratio=0.45,
+            )
+        )
+        # 同预算下若恶意提前停表超出 max_post_ratio 仍应精准拦截
+        early_stop_tel = runner.parse_host_timer_telemetry(
+            "Executed cycles: 2000000\nHost timer reads: count=2 span=1000000 samples=100000,1100000\n"
+        )
+        err_early = runner.verify_host_timer_integrity(
+            1000000,
+            early_stop_tel,
+            "mmio_timer",
+            suite="bench",
+            max_pre_cycles=2_000_000,
+            max_post_cycles=2_000_000,
+            max_pre_ratio=0.30,
+            max_post_ratio=0.30,
+            max_overhead_ratio=0.45,
+        )
+        self.assertIsNotNone(err_early)
+        self.assertIn("ANTI_CHEAT", err_early or "")
+
     def test_pr_policy_and_schema_four_admission_closures(self) -> None:
         import importlib.util
         import re

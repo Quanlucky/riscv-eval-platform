@@ -780,6 +780,7 @@ def synthesize_report_input_from_history(
                 "failed_perf_tests": [],
                 "composite_score": c.get("composite_score") or 0.0,
                 "perf_score": c.get("perf_score") or 0.0,
+                "perf_track_scores": c.get("perf_track_scores"),
                 "embench_perf_score": c.get("embench_perf_score"),
                 "compliance_score": c.get("compliance_score") or 0.0,
                 "code_density_score": c.get("code_density_score") or 0.0,
@@ -973,8 +974,8 @@ def build_report_payload(
         diagnostics: list[dict[str, Any]] = []
         enriched_rows: list[dict[str, Any]] = []
 
-        # 严格盲测脱敏：防御性将任意 visibility=hidden 真实题名映射为确定性匿名代号 hidden_perf_XX / hidden_func_XX
-        _hid_alias_re = re.compile(r"^hidden_(?:perf|func)_\d{2,}$")
+        # 严格盲测脱敏：防御性将任意 visibility=hidden 真实题名映射为确定性匿名代号；参赛者视角绝不输出隐藏逐题行
+        _hid_alias_re = re.compile(r"^hidden_(?:perf|func)_(?:\d{2,}|[0-9a-f]{8})$")
         _hid_perf_real: set[str] = set()
         _hid_func_real: set[str] = set()
         _hid_alias_map: dict[str, str] = {}
@@ -1063,12 +1064,18 @@ def build_report_payload(
                         rc_clean["name"] = name
                         rc_clean["visibility"] = "hidden"
                         rc_clean["rel_dir"] = f"<hidden>/{name}"
-                        rc_clean["score"] = None
+                        for fp_k in (
+                            "score", "instret", "cpi", "time_100mhz_us",
+                            "text_bytes", "data_bytes", "bss_bytes",
+                            "bus_wait_cycles", "stall_cycles", "flush_events",
+                        ):
+                            rc_clean[fp_k] = None
                         cst = rc_clean.get("status", "")
                         if cst and cst not in ("PASS", "SKIP_INCOMPATIBLE", "SKIP_FUNC_GATE"):
                             rc_clean["reason"] = "hidden test failed (details redacted)"
                         row_copy[cn] = rc_clean
-            enriched_rows.append(row_copy)
+            if (not row_is_hidden) or (audience == "maintainer"):
+                enriched_rows.append(row_copy)
 
             for cn in cores:
                 cmeta = core_meta[cn]
@@ -1092,9 +1099,9 @@ def build_report_payload(
                             "rel_dir": f"<hidden>/{name}" if is_hidden else ritem.get("rel_dir", ""),
                             "status": st,
                             "reason": diag_reason,
-                            "cycles": ritem.get("cycles"),
-                            "instret": ritem.get("instret"),
-                            "cpi": ritem.get("cpi"),
+                            "cycles": None if is_hidden else ritem.get("cycles"),
+                            "instret": None if is_hidden else ritem.get("instret"),
+                            "cpi": None if is_hidden else ritem.get("cpi"),
                             "log": log_info,
                         }
                     )
@@ -1176,8 +1183,13 @@ def build_report_payload(
             "perf_basis": data.get("perf_basis"),
             "suite_profile": data.get("suite_profile"),
             "certifications": data.get("certifications"),
-            "has_hidden": bool(data.get("has_hidden", False)) or any(r.get("visibility") == "hidden" for r in enriched_rows),
+            "has_hidden": bool(data.get("has_hidden", False)) or any(r.get("visibility") == "hidden" for r in rows),
+            "hidden_rows_omitted": bool(data.get("hidden_rows_omitted", False)) or (
+                (bool(data.get("has_hidden", False)) or any(r.get("visibility") == "hidden" for r in rows))
+                and not any(r.get("visibility") == "hidden" for r in enriched_rows)
+            ),
             "visibility_summary": data.get("visibility_summary"),
+            "hidden_perf_summary": data.get("hidden_perf_summary"),
             "tier_summary": _derive_tier_summary_from_rows(
                 enriched_rows,
                 explicit_ts=data.get("tier_summary"),
@@ -1185,7 +1197,7 @@ def build_report_payload(
             ),
             "func_gates": data.get("func_gates"),
             "pairwise_common_pass": data.get("pairwise_common_pass") or {},
-            "total_programs": len(enriched_rows),
+            "total_programs": int((data.get("fairness_contract") or {}).get("total_programs") or len(rows) or len(enriched_rows)),
             "geomean_cycle_ratio_b_over_a": gm_over_base.get(cores[1]) if len(cores) >= 2 else None,
             "geomean_cycle_ratio_over_baseline": gm_over_base,
             "geomean_cycle_ratio_all_common": gm_all_common,
@@ -1229,7 +1241,7 @@ def build_report_payload(
     enriched_rows = []
     coremark_scores = []
 
-    _s_alias_re = re.compile(r"^hidden_(?:perf|func)_\d{2,}$")
+    _s_alias_re = re.compile(r"^hidden_(?:perf|func)_(?:\d{2,}|[0-9a-f]{8})$")
     _s_perf_real: set[str] = set()
     _s_func_real: set[str] = set()
     _s_alias_map: dict[str, str] = {}
@@ -1276,13 +1288,19 @@ def build_report_payload(
         item["visibility"] = "hidden" if is_hidden else "public"
         if is_hidden:
             item["rel_dir"] = f"<hidden>/{name}"
-            item["score"] = None
+            for fp_k in (
+                "score", "instret", "cpi", "time_100mhz_us",
+                "text_bytes", "data_bytes", "bss_bytes",
+                "bus_wait_cycles", "stall_cycles", "flush_events",
+            ):
+                item[fp_k] = None
             if item.get("status") not in ("PASS", "SKIP_INCOMPATIBLE", "SKIP_FUNC_GATE", ""):
                 item["reason"] = "hidden test failed (details redacted)"
         item["requires"] = pmeta.get("requires", [])
         item["dimensions"] = pmeta.get("dimensions", [])
         item["layer"] = pmeta.get("layer", r.get("suite", ""))
-        enriched_rows.append(item)
+        if (not is_hidden) or (audience == "maintainer"):
+            enriched_rows.append(item)
 
         if not is_hidden and r.get("score") is not None:
             try:
@@ -1310,13 +1328,18 @@ def build_report_payload(
                     "rel_dir": f"<hidden>/{name}" if is_hidden else r.get("rel_dir", ""),
                     "status": st,
                     "reason": diag_reason,
-                    "cycles": r.get("cycles"),
-                    "instret": r.get("instret"),
-                    "cpi": r.get("cpi"),
+                    "cycles": None if is_hidden else r.get("cycles"),
+                    "instret": None if is_hidden else r.get("instret"),
+                    "cpi": None if is_hidden else r.get("cpi"),
                     "log": log_info,
                 }
             )
 
+    single_counts = data.get("counts") or {}
+    single_total_from_counts = sum(int(v) for v in single_counts.values() if isinstance(v, (int, float)))
+    single_has_hidden = bool((data.get("visibility_summary") or {}).get("has_hidden", False)) or bool(
+        (data.get("hidden_perf_summary") or {}).get("has_hidden", False)
+    ) or any(r.get("visibility") == "hidden" for r in results)
     default_title = f"RISC-V 单核评测可视化报告：{meta['display_name']}"
     return {
         "mode": "single",
@@ -1327,17 +1350,21 @@ def build_report_payload(
         "source_json": safe_rel(source_path),
         "cores": [core_name],
         "core_meta": {core_name: meta},
-        "counts": {core_name: data.get("counts", {})},
+        "counts": {core_name: single_counts},
         "avg_cpi": {core_name: avg_cpi},
         "total_wall_s": data.get("total_wall_s"),
         "suite_profile": data.get("suite_profile"),
         "certification": data.get("certification"),
-        "has_hidden": bool((data.get("visibility_summary") or {}).get("has_hidden", False)) or any(r.get("visibility") == "hidden" for r in enriched_rows),
+        "has_hidden": single_has_hidden,
+        "hidden_rows_omitted": bool(data.get("hidden_rows_omitted", False)) or (
+            single_has_hidden and not any(r.get("visibility") == "hidden" for r in enriched_rows)
+        ),
         "visibility_summary": data.get("visibility_summary"),
+        "hidden_perf_summary": data.get("hidden_perf_summary"),
         "tier_summary": _derive_tier_summary_from_rows(enriched_rows, explicit_ts=data.get("tier_summary")),
         "func_gate": data.get("func_gate"),
         "rerun_summary": data.get("rerun_summary"),
-        "total_programs": len(enriched_rows),
+        "total_programs": single_total_from_counts or len(enriched_rows),
         "coremark_scores": coremark_scores,
         "rows": enriched_rows,
         "diagnostics": diagnostics,
@@ -2485,6 +2512,14 @@ body {
       <span class="section-sub" id="perf-sub">悬停数据柱可查看精确周期、指令数、CPI 与 100 MHz 折算耗时</span>
     </div>
 
+    <div class="card" id="perf-track-card" style="display:none; margin-bottom: 16px;">
+      <div class="controls-bar" style="margin-bottom: 8px;">
+        <strong style="font-size: 14px;">📊 四赛道性能聚合对比（计算 / 控制流 / 访存 / 综合 · 对外不暴露隐藏单题明细）</strong>
+        <span style="font-size: 12px; color: var(--text-soft);">赛道得分 = 100 / 赛道相对基线几何平均周期比（&gt;100 超越基线）</span>
+      </div>
+      <div id="perf-track-body"></div>
+    </div>
+
     <div class="card" style="margin-bottom: 16px;">
       <div class="controls-bar">
         <div class="pill-group" id="ratio-core-pills" style="display:none;"></div>
@@ -2548,6 +2583,14 @@ body {
     </div>
     <div class="cov-layer-grid" id="cov-layer-grid"></div>
 
+    <div class="card" id="perf-track-card" style="display:none; margin-bottom: 16px;">
+      <div class="controls-bar" style="margin-bottom: 8px;">
+        <strong style="font-size: 14px;">📊 四赛道性能聚合对比（计算 / 控制流 / 访存 / 综合 · 对外不暴露隐藏单题明细）</strong>
+        <span style="font-size: 12px; color: var(--text-soft);">赛道得分 = 100 / 赛道相对基线几何平均周期比（&gt;100 超越基线）</span>
+      </div>
+      <div id="perf-track-body"></div>
+    </div>
+
     <div class="card" style="margin-bottom: 16px;">
       <div class="controls-bar">
         <div class="pill-group" id="hm-filter-pills">
@@ -2583,6 +2626,14 @@ body {
       <span class="section-sub" id="dynprof-sub">基于退休 PC 频次直方图 × 反汇编精确关联（零外部 CDN SVG · 严守 隐藏赛道聚合脱敏）</span>
     </div>
     <div class="dynprof-kpi-grid" id="dynprof-kpi-grid"></div>
+    <div class="card" id="perf-track-card" style="display:none; margin-bottom: 16px;">
+      <div class="controls-bar" style="margin-bottom: 8px;">
+        <strong style="font-size: 14px;">📊 四赛道性能聚合对比（计算 / 控制流 / 访存 / 综合 · 对外不暴露隐藏单题明细）</strong>
+        <span style="font-size: 12px; color: var(--text-soft);">赛道得分 = 100 / 赛道相对基线几何平均周期比（&gt;100 超越基线）</span>
+      </div>
+      <div id="perf-track-body"></div>
+    </div>
+
     <div class="card" style="margin-bottom: 16px;">
       <div class="controls-bar">
         <div class="pill-group" id="dynprof-mode-pills">
@@ -2909,9 +2960,10 @@ body {
       });
 
       if (DATA.has_hidden) {
-        const pubCnt = DATA.rows.filter(r => r.visibility !== "hidden").length;
-        const hidCnt = DATA.rows.filter(r => r.visibility === "hidden").length;
         const vsMap = DATA.visibility_summary || {};
+        const firstVs = vsMap[CORES[0]] || null;
+        const pubCnt = firstVs?.public?.total ?? DATA.rows.filter(r => (r.visibility || "public") !== "hidden").length;
+        const hidCnt = firstVs?.hidden?.total ?? DATA.rows.filter(r => r.visibility === "hidden").length;
         const hidSub = CORES.map(cn => {
           const hs = vsMap[cn]?.hidden;
           const hp = hs ? hs.pass : DATA.rows.filter(r => r.visibility === "hidden" && r[cn]?.status === "PASS").length;
@@ -2920,7 +2972,7 @@ body {
         cards.push({
           label: "🔒 公开 / 隐藏规模",
           val: `公 ${pubCnt} · 隐 ${hidCnt}`,
-          sub: `隐藏 PASS：${hidSub}（防作弊脱敏）`,
+          sub: `隐藏 PASS：${hidSub}（仅公开四赛道聚合）`,
           color: "var(--warn)",
         });
       }
@@ -3424,7 +3476,7 @@ body {
       return;
     }
 
-    // Code Size (.text) for bench workloads (N-Core)
+    // Code Size (.text) for bench workloads (N-Core) - 跳过已脱敏置空的隐藏行
     const benchItems = DATA.rows.filter(r => r.suite === "bench").map(r => {
       const sz = {};
       if (IS_COMPARE) {
@@ -3433,7 +3485,13 @@ body {
         sz[CORE_A] = r.text_bytes || 0;
       }
       return { name: r.name, sz, maxSz: Math.max(...Object.values(sz)) };
-    }).sort((x, y) => y.maxSz - x.maxSz);
+    }).filter(d => d.maxSz > 0).sort((x, y) => y.maxSz - x.maxSz);
+
+    if (!benchItems.length) {
+      legend.innerHTML = "";
+      container.innerHTML = `<div style="padding:28px 16px;text-align:center;color:var(--text-soft);font-size:12.5px;">🔒 隐藏性能基准单题 <code>.text</code> 代码体积已防作弊脱敏，不展示逐题体积柱状图；综合总分中的<b>代码密度分</b>已基于原始体积准确折算。</div>`;
+      return;
+    }
 
     legend.innerHTML = CORES.map(cn =>
       `<span class="legend-item"><span class="legend-swatch" style="background:${CORE_COLOR[cn]}"></span>${esc(cn)} .text (B)</span>`
@@ -4700,7 +4758,7 @@ body {
       <th>性能分<br><span style="font-weight:500;font-size:10px;color:var(--text-soft);">仅 bench 组</span></th>
       <th>性能周期比</th>
       <th>均值CPI</th>
-      <th>Embench</th>
+      <th>四赛道<br><span style="font-weight:500;font-size:10px;color:var(--text-soft);">算 / 控 / 存 / 综</span></th>
       <th>CoreMark<br><span style="font-weight:500;font-size:10px;color:var(--text-soft);">${hasCm3 ? "-O2/-O3 仿真估算*" : "统一 -O2 仿真估算*"}</span></th>
       <th>功能合规分<br><span style="font-weight:500;font-size:10px;color:var(--text-soft);">兼容通过·全集覆盖</span></th>
       <th>代码密度</th>
@@ -4772,7 +4830,14 @@ body {
         <td>${perfScoreStr}</td>
         <td>${it.cycle_ratio_all_common ? it.cycle_ratio_all_common.toFixed(2) + "×" : "-"}</td>
         <td>${it.avg_cpi ? it.avg_cpi.toFixed(2) : "-"}</td>
-        <td>${it.embench_perf_score ? it.embench_perf_score.toFixed(1) : "-"}</td>
+        <td>${(() => {
+          const pts = it.perf_track_scores;
+          if (pts && (pts.compute != null || pts.control != null || pts.memory != null || pts.composite != null)) {
+            const fmtT = v => (v != null ? Number(v).toFixed(0) : "-");
+            return `<span style="font-family:var(--mono);font-size:11.5px;">${fmtT(pts.compute)} / ${fmtT(pts.control)} / ${fmtT(pts.memory)} / ${fmtT(pts.composite)}</span>`;
+          }
+          return it.embench_perf_score ? `${Number(it.embench_perf_score).toFixed(1)} <span style="color:var(--text-soft);font-size:10px;">(旧)</span>` : "-";
+        })()}</td>
         <td>${esc(cmStr)}</td>
         <td>${it.compliance_score.toFixed(1)} <span style="color:var(--text-soft);">(${compDetail})</span></td>
         <td>${it.code_density_score.toFixed(1)}</td>
@@ -4898,9 +4963,10 @@ body {
       })()}
       ${(() => {
         if (!DATA.has_hidden) return "";
-        const pubCnt = DATA.rows.filter(r => (r.visibility || "public") !== "hidden").length;
-        const hidCnt = DATA.rows.filter(r => r.visibility === "hidden").length;
         const vsMap = DATA.visibility_summary || {};
+        const firstVs = vsMap[CORES[0]] || null;
+        const pubCnt = firstVs?.public?.total ?? DATA.rows.filter(r => (r.visibility || "public") !== "hidden").length;
+        const hidCnt = firstVs?.hidden?.total ?? DATA.rows.filter(r => r.visibility === "hidden").length;
         const linesHtml = CORES.map(cn => {
           const vs = vsMap[cn];
           if (!vs || !vs.hidden) return `<code>${esc(cn)}</code>：公开 ${pubCnt} 项 · 隐藏 ${hidCnt} 项`;
@@ -4911,9 +4977,9 @@ body {
         }).join("<br>");
         return `
       <div class="contract-card">
-        <div class="contract-title"><span>🛡️ 公开 / 隐藏测试分离与防作弊脱敏</span><span class="badge st-PASS">REDACTED</span></div>
+        <div class="contract-title"><span>🛡️ 公开 / 隐藏测试分离与四赛道聚合脱敏</span><span class="badge st-PASS">REDACTED</span></div>
         <div class="contract-body">
-          公开集 <b>${pubCnt}</b> 项 + 外部私有隐藏集 <b>${hidCnt}</b> 项；隐藏用例失败仅输出脱敏状态与周期，严禁泄漏输入、日志、二进制与黄金答案。<br>
+          公开集 <b>${pubCnt}</b> 项 + 外部私有隐藏集 <b>${hidCnt}</b> 项；对外仅输出四赛道聚合得分与通过率，不暴露隐藏逐题明细、单题周期与代码指纹。<br>
           ${linesHtml}
         </div>
       </div>`;
@@ -5681,12 +5747,65 @@ body {
     renderHistoryLedger();
   }
 
+  function renderPerfTrackSection() {
+    const card = document.getElementById("perf-track-card");
+    const body = document.getElementById("perf-track-body");
+    if (!card || !body) return;
+    const trackMeta = [
+      { key: "compute", label: "计算赛道 (Compute)" },
+      { key: "control", label: "控制流赛道 (Control)" },
+      { key: "memory", label: "访存赛道 (Memory)" },
+      { key: "composite", label: "综合赛道 (Composite)" },
+    ];
+    if (IS_COMPARE) {
+      const lb = DATA.leaderboard || [];
+      const activeTracks = trackMeta.filter(tm =>
+        lb.some(e => (e.perf_track_details?.[tm.key]?.total || 0) > 0 || e.perf_track_scores?.[tm.key] != null)
+      );
+      if (!activeTracks.length) {
+        card.style.display = "none";
+        return;
+      }
+      card.style.display = "";
+      const headCols = CORES.map(cn => `<th><span class="core-dot" style="background:${CORE_COLOR[cn]};"></span>${esc(cn)}</th>`).join("");
+      const bodyRows = activeTracks.map(tm => {
+        const tCells = CORES.map(cn => {
+          const e = lb.find(x => x.core === cn) || {};
+          const td = e.perf_track_details?.[tm.key] || {};
+          const sc = td.score ?? e.perf_track_scores?.[tm.key] ?? null;
+          const rt = td.cycle_ratio ?? null;
+          const cntTxt = (td.total > 0) ? ` <span style="color:var(--text-soft);font-size:11px;">(${td.pass ?? 0}/${td.total})</span>` : "";
+          const rtTxt = rt != null ? ` · <span style="color:var(--text-soft);">${Number(rt).toFixed(2)}×</span>` : "";
+          return `<td>${sc != null ? `<b>${Number(sc).toFixed(1)}</b>` : "-"}${rtTxt}${cntTxt}</td>`;
+        }).join("");
+        return `<tr><td class="left"><b>${esc(tm.label)}</b></td>${tCells}</tr>`;
+      }).join("");
+      body.innerHTML = `<div class="table-wrap"><table class="data-table"><thead><tr><th class="left">性能赛道</th>${headCols}</tr></thead><tbody>${bodyRows}</tbody></table></div>`;
+      return;
+    }
+    const hs = DATA.hidden_perf_summary;
+    const hTracks = hs?.tracks || {};
+    const activeSingle = trackMeta.filter(tm => (hTracks[tm.key]?.total || 0) > 0);
+    if (!activeSingle.length) {
+      card.style.display = "none";
+      return;
+    }
+    card.style.display = "";
+    const rowsHtml = activeSingle.map(tm => {
+      const tb = hTracks[tm.key];
+      const pct = tb.compat_pass_rate_pct != null ? `${Number(tb.compat_pass_rate_pct).toFixed(1)}%` : "-";
+      return `<tr><td class="left"><b>${esc(tm.label)}</b></td><td>${tb.pass ?? 0}</td><td>${tb.fail ?? 0}</td><td>${tb.skip ?? 0}</td><td>${tb.total ?? 0}</td><td><b>${pct}</b></td></tr>`;
+    }).join("");
+    body.innerHTML = `<div class="table-wrap"><table class="data-table"><thead><tr><th class="left">性能赛道</th><th>通过</th><th>失败</th><th>跳过</th><th>总计</th><th>通过率</th></tr></thead><tbody>${rowsHtml}</tbody></table></div>`;
+  }
+
   // Initial render
   renderBoardAndTrackControls();
   renderLeaderboard();
   renderFairnessContract();
   renderKPIs();
   renderCoreCards();
+  renderPerfTrackSection();
   renderMainChart();
   renderCPIChart();
   renderAuxChart();

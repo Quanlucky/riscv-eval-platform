@@ -411,7 +411,7 @@ def aggregate_profiles(
 
 
 def _load_track_membership(extra_bench_dirs: list[Path]) -> dict[str, str]:
-    """从仓外 suites/perf_{compute,control,memory,composite}.yaml 自动读取各性能程序所属赛道。"""
+    """从隐藏题 test.yaml 的 perf_track 字段及仓外 suites/perf_{compute,control,memory,composite}.yaml 自动读取各性能程序所属赛道。"""
     mapping: dict[str, str] = {}
     search_roots = [REPO_ROOT / "platform" / "suites"] + [d / "suites" for d in extra_bench_dirs]
     for sroot in search_roots:
@@ -428,6 +428,19 @@ def _load_track_membership(extra_bench_dirs: list[Path]) -> dict[str, str]:
             inc = (doc.get("selection") or doc.get("select") or {}).get("include_tests") or []
             for tname in inc:
                 mapping[str(tname)] = track
+    # 优先尊重 test.yaml 自身声明的 perf_track 字段
+    for bdir in extra_bench_dirs:
+        if not bdir.is_dir():
+            continue
+        for yp in sorted(bdir.rglob("test.yaml")):
+            try:
+                doc = yaml.safe_load(yp.read_text(encoding="utf-8")) or {}
+            except Exception:  # noqa: BLE001
+                continue
+            pt = doc.get("perf_track")
+            tn = doc.get("name")
+            if isinstance(tn, str) and pt in ("compute", "control", "memory", "composite"):
+                mapping[tn] = f"perf_{pt}"
     return mapping
 
 

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -110,6 +111,67 @@ def check_file(path: Path, repo_root: Path, max_bytes: int) -> list[str]:
     return [f"{rel_posix}: {r}" for r in reasons]
 
 
+def load_name_blocklist(
+    *,
+    blocklist_file: Path | None = None,
+    env_value: str | None = None,
+) -> list[str]:
+    """加载隐藏测试题名黑名单（通过 CI Secret 环境变量或外部文件动态注入，不入公开仓）。"""
+    raw_lines: list[str] = []
+    if blocklist_file is not None and blocklist_file.is_file():
+        raw_lines.extend(blocklist_file.read_text(encoding="utf-8", errors="ignore").splitlines())
+    raw_env = env_value if env_value is not None else os.environ.get("HIDDEN_BENCH_NAME_BLOCKLIST", "")
+    if raw_env:
+        raw_lines.extend(raw_env.splitlines())
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for line in raw_lines:
+        body = line.split("#", 1)[0].strip()
+        if not body:
+            continue
+        for tok in re.split(r"[\s,;]+", body):
+            tok = tok.strip()
+            if len(tok) < 2:
+                continue
+            low = tok.lower()
+            if low not in seen:
+                seen.add(low)
+                cleaned.append(low)
+    return cleaned
+
+
+def check_file_name_blocklist(
+    path: Path,
+    repo_root: Path,
+    blocklist: list[str],
+    *,
+    max_text_bytes: int = 2 * 1024 * 1024,
+) -> list[str]:
+    """检查公开仓库文本文件是否包含受控黑名单中的隐藏测试题名。"""
+    if not blocklist or not path.is_file() or path.is_symlink():
+        return []
+    try:
+        if path.stat().st_size > max_text_bytes:
+            return []
+        raw = path.read_bytes()
+    except OSError:
+        return []
+    if b"\x00" in raw[:4096]:
+        return []
+    text = raw.decode("utf-8", errors="ignore")
+    rel_posix = path.relative_to(repo_root).as_posix()
+    hits: list[str] = []
+    for name in blocklist:
+        variants = {name, name.replace("_", "-"), name.replace("-", "_")}
+        pat = re.compile(
+            r"(?<![A-Za-z0-9_])(?:" + "|".join(re.escape(v) for v in sorted(variants)) + r")(?![A-Za-z0-9_])",
+            re.IGNORECASE,
+        )
+        if pat.search(text):
+            hits.append(f"{rel_posix}: 命中受控隐藏测试题名黑名单 '{name}'")
+    return hits
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="检查仓库是否存在敏感工艺库或违规大文件")
     parser.add_argument(
@@ -124,16 +186,25 @@ def main() -> int:
         default=5.0,
         help="单文件体积上限 (MB)，默认 5.0",
     )
+    parser.add_argument(
+        "--name-blocklist-file",
+        type=Path,
+        default=None,
+        help="可选：外部隐藏题名黑名单文件路径（一行一个；也可通过 HIDDEN_BENCH_NAME_BLOCKLIST 环境变量注入）",
+    )
     args = parser.parse_args()
 
     repo_root = Path(__file__).resolve().parent.parent
     max_bytes = int(args.max_mb * 1024 * 1024)
     targets = list_target_files(repo_root, args.mode)
+    blocklist = load_name_blocklist(blocklist_file=args.name_blocklist_file)
 
     violations: list[str] = []
     for f in targets:
         if f.exists():
             violations.extend(check_file(f, repo_root, max_bytes))
+            if blocklist:
+                violations.extend(check_file_name_blocklist(f, repo_root, blocklist))
 
     if violations:
         print("[FAIL] 发现违规文件，已拦截！请立即移出仓库或检查 .gitignore：")
@@ -141,7 +212,8 @@ def main() -> int:
             print(f"  - {v}")
         return 1
 
-    print(f"[PASS] 安全扫描通过：已检查 {len(targets)} 个文件，未发现敏感工艺库或违规产物。")
+    extra = f"，黑名单守卫 ({len(blocklist)} 项) 通过" if blocklist else ""
+    print(f"[PASS] 安全扫描通过：已检查 {len(targets)} 个文件，未发现敏感工艺库或违规产物{extra}。")
     return 0
 
 
