@@ -1345,7 +1345,12 @@ def replay_bundle(
         replay_out_root.mkdir(parents=True, exist_ok=True)
         replay_run_dir = replay_out_root / test_name / "run"
 
-        exec_env: dict[str, str] = {}
+        exec_env: dict[str, str] = os.environ.copy()
+        for stale_key in (
+            "LOAD_DATA", "DUMP_MEM", "EXTRA_CFLAGS", "CM_ITERS", "EMBENCH_GSF",
+            "WAVE", "WAVE_FILE", "MEM_LATENCY", "MEM_STALL_SEED", "MEM_STALL_MAX",
+        ):
+            exec_env.pop(stale_key, None)
         for ek, ev in safe_core_env.items():
             exec_env[ek] = ev
         exec_env["CORE_NAME"] = core_cfg.name

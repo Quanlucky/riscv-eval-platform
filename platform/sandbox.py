@@ -470,14 +470,13 @@ def resolve_core_sim_host_path(
       3. `CORE_SIM_DEFAULTS` 中的标准默认路径（`$HOME/<core>-build/...`）
     """
     validate_core_env(core_env)
-    env_src = host_env if host_env is not None else os.environ
     sim_var, default_home_rel = CORE_SIM_DEFAULTS.get(
         core_name,
         (f"{core_name.upper()}_SIM", f"{core_name}-build/V{core_name}_soc"),
     )
 
-    # 1. 显式宿主机环境变量覆盖
-    explicit = env_src.get(sim_var)
+    # 1. 显式宿主机环境变量覆盖（优先调用方 exec_env，缺省时回退当前进程 os.environ）
+    explicit = host_env[sim_var] if (host_env is not None and sim_var in host_env) else os.environ.get(sim_var)
     if explicit:
         return sim_var, Path(os.path.expanduser(os.path.expandvars(explicit))).resolve()
 
