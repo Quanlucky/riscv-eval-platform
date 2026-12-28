@@ -134,7 +134,11 @@ flist_rel = str(sim_cfg.get("rtl_filelist") or f"cores/{core_name}/adapter/rtl_f
 if flist_rel != f"cores/{core_name}/adapter/rtl_files.f":
     print(f"[ERROR] sim.rtl_filelist 必须为 cores/{core_name}/adapter/rtl_files.f，当前为 {flist_rel!r}", file=sys.stderr)
     sys.exit(1)
-flist_path = (repo / flist_rel).resolve()
+flist_raw = repo / flist_rel
+if flist_raw.is_symlink():
+    print(f"[ERROR] 安全红线：声明式 RTL 清单严禁使用符号链接: {flist_rel}", file=sys.stderr)
+    sys.exit(1)
+flist_path = flist_raw.resolve()
 if not flist_path.is_file():
     print(f"[ERROR] 未找到声明式 RTL 清单: {flist_path}", file=sys.stderr)
     sys.exit(1)
@@ -145,9 +149,41 @@ REL_PATH_RE = re.compile(r"^[A-Za-z0-9_./-]+$")
 DEFINE_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:=[A-Za-z0-9_]+)?$")
 
 
+def check_no_symlink_components(base_dir: Path, rel_str: str) -> None:
+    cur = base_dir
+    for part in Path(rel_str).parts:
+        cur = cur / part
+        if os.path.islink(cur):
+            raise ValueError(f"安全红线：路径包含禁止的符号链接 '{rel_str}' ({cur.name})")
+
+
+def audit_tree_no_symlinks(root_dir: Path, allowed_base: Path, label: str) -> list[Path]:
+    ordinary_files: list[Path] = []
+    if os.path.islink(root_dir):
+        raise ValueError(f"安全红线：{label} 目录本身为符号链接: {root_dir.name}")
+    for cur_root, dirnames, filenames in os.walk(root_dir, topdown=True, followlinks=False):
+        cur_path = Path(cur_root)
+        for dname in list(dirnames):
+            dp = cur_path / dname
+            if os.path.islink(dp):
+                raise ValueError(f"安全红线：{label} 目录包含禁止的子目录符号链接 '{dp.relative_to(allowed_base).as_posix()}'")
+            if not dp.resolve().is_relative_to(allowed_base):
+                raise ValueError(f"安全红线：{label} 子目录越出允许边界 '{dname}'")
+        for fname in filenames:
+            fp = cur_path / fname
+            if os.path.islink(fp):
+                raise ValueError(f"安全红线：{label} 目录包含禁止的文件符号链接 '{fp.relative_to(allowed_base).as_posix()}'")
+            rp = fp.resolve()
+            if not rp.is_relative_to(allowed_base):
+                raise ValueError(f"安全红线：{label} 文件越出允许边界 '{fname}'")
+            ordinary_files.append(rp)
+    return ordinary_files
+
+
 def resolve_safe(base_dir: Path, rel_str: str, *, allow_dir: bool = False, exts: set[str] | None = None) -> Path:
     if not rel_str or rel_str.startswith(("/", "\\", "-")) or ".." in Path(rel_str).parts or not REL_PATH_RE.match(rel_str):
         raise ValueError(f"非法相对路径 '{rel_str}'")
+    check_no_symlink_components(base_dir, rel_str)
     target = (base_dir / rel_str).resolve()
     try:
         target.relative_to(base_dir)
@@ -167,6 +203,7 @@ def resolve_safe(base_dir: Path, rel_str: str, *, allow_dir: bool = False, exts:
 rtl_sources: list[str] = []
 adapter_sources: list[str] = []
 incdirs: list[str] = []
+incdir_entries: list[tuple[Path, Path, str]] = []
 defines: list[str] = []
 has_adapter_rtl = False
 
@@ -186,9 +223,11 @@ for lineno, raw_line in enumerate(flist_path.read_text(encoding="utf-8").splitli
         elif line.startswith("incdir:rtl:"):
             d = resolve_safe(rtl_dir, line[11:].strip(), allow_dir=True)
             incdirs.append(str(d))
+            incdir_entries.append((d, rtl_dir, "incdir:rtl"))
         elif line.startswith("incdir:adapter:"):
             d = resolve_safe(adapter_dir, line[15:].strip(), allow_dir=True)
             incdirs.append(str(d))
+            incdir_entries.append((d, adapter_dir, "incdir:adapter"))
         elif line.startswith("define:"):
             val = line[7:].strip()
             if not DEFINE_RE.match(val):
@@ -204,19 +243,37 @@ if not rtl_sources or not has_adapter_rtl:
     print(f"[ERROR] {flist_rel} 至少需包含 1 份 adapter:<top>.sv/.v 包装源码", file=sys.stderr)
     sys.exit(1)
 
+# 符号链接与边界清查：禁绝 adapter/ 与全部声明 incdir 下的符号链接（防 rglob 跳过与目录逃逸）
+adapter_inc_files: list[Path] = []
+try:
+    audit_tree_no_symlinks(adapter_dir, adapter_dir, "adapter")
+    for idir, ibase, ilabel in incdir_entries:
+        files_in_inc = audit_tree_no_symlinks(idir, ibase, ilabel)
+        if ibase == adapter_dir:
+            adapter_inc_files.extend(files_in_inc)
+except ValueError as exc:
+    print(f"[ERROR] {exc}", file=sys.stderr)
+    sys.exit(1)
+
 # 源码层静态安全预检：
-#   1) 仓内 adapter/ 包装源码始终执行严格文本扫描（即使位于未激活条件编译分支亦禁止宿主机交互原语）；
+#   1) 仓内 adapter/ 包装源码与 incdir:adapter 下全部普通文件（不限后缀）始终执行严格文本扫描
+#      （即使位于未激活条件编译分支亦禁止宿主机交互原语）；
 #   2) 外部上游 rtl: 源码在此先行阻断越界/绝对路径 `include，避免预处理阶段接触宿主机任意文件；
-#      宿主机交互原语改在阶段 1a（verilator -E 预处理后）与阶段 2（生成 C++ 后）审计，
-#      以消除对未引用 incdir 头文件及未激活 `ifndef SYNTHESIS 分支的误报。
+#      宿主机交互原语改在阶段 1a（verilator -E 预处理后，覆盖所有实际 `include 的任意后缀文件与宏展开）
+#      与阶段 2（生成 C++ 后）审计，以消除对未引用 incdir 头文件及未激活 `ifndef SYNTHESIS 分支的误报。
 COMMENT_RE = re.compile(r"//[^\n]*|/\*.*?\*/", re.S)
+FORBIDDEN_RTL_RAW_PATTERNS = (
+    (re.compile(r"(?://|/\*)\s*verilator[\s_]+public(?:_[a-z_]+)?\b"), "Verilator public 注释编译指令"),
+)
 FORBIDDEN_RTL_SRC_PATTERNS = (
     (re.compile(r"\$c(?:32|64)?\s*\("), "Verilator $c() 原始 C++ 代码嵌入原语"),
+    (re.compile(r"`(?:systemc_header|systemc_imp_header|systemc_interface|systemc_ctor|systemc_dtor|systemc_implementation|verilator_config)\b"), "Verilator `systemc_* / `verilator_config 内联 C++ 或配置指令"),
     (re.compile(r"\b(?:import|export)\s+\"DPI(?:-C)?\""), "SystemVerilog DPI-C 外部函数绑定"),
     (re.compile(r"\$system\s*\("), "Verilog $system() 宿主机命令执行系统任务"),
     (re.compile(r"\$(?:fopen|fclose|fdump|fgets|fscanf|fread|fwrite|fdisplay|fstrobe|fmonitor)\b"), "Verilog 文件 I/O 系统任务"),
     (re.compile(r"\$(?:readmem[bh]|writemem[bh])\b"), "Verilog $readmem/$writemem 任意文件读写任务"),
-    (re.compile(r"verilator[\s_]+public"), "Verilator public 内部状态暴露指令"),
+    (re.compile(r"\$(?:value|test)\$plusargs\b"), "Verilog $value$plusargs/$test$plusargs 命令行参数注入"),
+    (re.compile(r"verilator[\s_]+public(?:_[a-z_]+)?\b"), "Verilator public 内部状态暴露指令"),
 )
 UNSAFE_INCLUDE_RE = re.compile(r"`include\s+[\"<]([^\">]+)[\">]")
 
@@ -225,6 +282,10 @@ def audit_raw_rtl_file(fp: Path, *, check_primitives: bool) -> None:
     raw = fp.read_text(encoding="utf-8", errors="replace")
     stripped = COMMENT_RE.sub(" ", raw)
     if check_primitives:
+        for rx, desc in FORBIDDEN_RTL_RAW_PATTERNS:
+            m = rx.search(raw)
+            if m:
+                raise ValueError(f"安全红线：adapter 源码 {fp.name} 包含禁止的宿主机交互原语 '{m.group(0)}' ({desc})")
         for rx, desc in FORBIDDEN_RTL_SRC_PATTERNS:
             m = rx.search(stripped)
             if m:
@@ -235,8 +296,8 @@ def audit_raw_rtl_file(fp: Path, *, check_primitives: bool) -> None:
             raise ValueError(f"安全红线：RTL 源码 {fp.name} 包含越界或绝对路径 `include '{inc_target}'")
 
 
-adapter_set = set(adapter_sources)
-for sf_str in sorted(set(rtl_sources)):
+adapter_set = set(adapter_sources) | {str(p) for p in adapter_inc_files}
+for sf_str in sorted(set(rtl_sources) | adapter_set):
     sf = Path(sf_str)
     if sf.is_file():
         try:
@@ -330,11 +391,13 @@ LINE_DIR_RE = re.compile(r'^`line\s+(\d+)\s+"((?:\\.|[^"\\])*)"(?:\s+\d+)?\s*$')
 ERR_PATH_RE = re.compile(r"^%Error(?:-[A-Z0-9_]+)?:\s+([^:\n]+?):\d+:", re.M)
 FORBIDDEN_RTL_SRC_PATTERNS = (
     (re.compile(r"\$c(?:32|64)?\s*\("), "Verilator $c() 原始 C++ 代码嵌入原语"),
+    (re.compile(r"`(?:systemc_header|systemc_imp_header|systemc_interface|systemc_ctor|systemc_dtor|systemc_implementation|verilator_config)\b"), "Verilator `systemc_* / `verilator_config 内联 C++ 或配置指令"),
     (re.compile(r"\b(?:import|export)\s+\"DPI(?:-C)?\""), "SystemVerilog DPI-C 外部函数绑定"),
     (re.compile(r"\$system\s*\("), "Verilog $system() 宿主机命令执行系统任务"),
     (re.compile(r"\$(?:fopen|fclose|fdump|fgets|fscanf|fread|fwrite|fdisplay|fstrobe|fmonitor)\b"), "Verilog 文件 I/O 系统任务"),
     (re.compile(r"\$(?:readmem[bh]|writemem[bh])\b"), "Verilog $readmem/$writemem 任意文件读写任务"),
-    (re.compile(r"verilator[\s_]+public"), "Verilator public 内部状态暴露指令"),
+    (re.compile(r"\$(?:value|test)\$plusargs\b"), "Verilog $value$plusargs/$test$plusargs 命令行参数注入"),
+    (re.compile(r"verilator[\s_]+public(?:_[a-z_]+)?\b"), "Verilator public 内部状态暴露指令"),
 )
 
 
@@ -489,12 +552,16 @@ from pathlib import Path
 bdir = Path(sys.argv[1]).resolve()
 top_mod = sys.argv[2]
 
+CPP_COMMENT_RE = re.compile(r"//[^\n]*|/\*.*?\*/", re.S)
 FORBIDDEN_CPP_PATTERNS = (
+    (re.compile(r'#include\s*[<"](?!verilated|V)'), "非白名单 C/C++ 头文件引入"),
     (re.compile(r"\bsvdpi\.h\b|__Vdpiimwrap|__Vdpiexwrap|\bVerilatedDpi\b"), "DPI-C 外部符号绑定"),
     (re.compile(r"\bVL_SYSTEM_[A-Z0-9_]+\b"), "Verilog $system() 宿主机命令调用"),
     (re.compile(r"\bVL_(?:FOPEN|FCLOSE|FWRITE|FDISPLAY|FGETS|FSCANF|FREAD|FDUMP)_[A-Z0-9_]*\b"), "Verilog 文件 I/O 系统调用"),
-    (re.compile(r"\bVL_(?:READMEM|WRITEMEM|VALUEPLUSARGS)_[A-Z0-9_]*\b"), "Verilog 外部文件读写或参数注入"),
-    (re.compile(r"\b(?:popen|pclose|dlopen|dlsym|fork|vfork|execve|execl|execlp|execvp|symlink|unlink|chmod)\s*\("), "危险 POSIX 宿主机系统调用"),
+    (re.compile(r"\bVL_(?:READMEM|WRITEMEM|VALUEPLUSARGS|TESTPLUSARGS)_[A-Z0-9_]*\b"), "Verilog 外部文件读写或参数注入"),
+    (re.compile(r"\b(?:popen|pclose|dlopen|dlsym|fork|vfork|execve|execl|execlp|execvp|symlink|unlink|chmod|syscall)\s*\("), "危险 POSIX 宿主机系统调用"),
+    (re.compile(r"(?<!->)(?<!\.)\b(?:open|openat|creat|write|writev|dprintf|dup2|mmap)\s*\("), "危险 POSIX 文件/内存系统调用"),
+    (re.compile(r"\b(?:asm|__asm__|__asm)\b"), "内联汇编注入"),
     (re.compile(r"(?:\bstd::|\b::)?system\s*\("), "C/C++ system() 命令执行调用"),
     (re.compile(r"\bstd::(?:ofstream|ifstream|fstream|filesystem)\b|\bfopen\s*\(|\bfreopen\s*\("), "未授权 C/C++ 文件流访问"),
     (re.compile(r"Host\s+timer\s+reads:|Executed\s+cycles:"), "伪造平台主机计时审计输出"),
@@ -507,7 +574,7 @@ if not gen_files:
     sys.exit(1)
 
 for gf in gen_files:
-    txt = gf.read_text(encoding="utf-8", errors="replace")
+    txt = CPP_COMMENT_RE.sub(" ", gf.read_text(encoding="utf-8", errors="replace"))
     for rx, desc in FORBIDDEN_CPP_PATTERNS:
         m = rx.search(txt)
         if m:

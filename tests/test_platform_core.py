@@ -1722,6 +1722,153 @@ class TestAntiCheatAndPRPolicy(unittest.TestCase):
                 self.assertNotEqual(rc_rep, 0)
                 self.assertFalse((Path(td) / "escaped_pwn.txt").exists())
 
+    def test_verilator_systemc_macro_paste_inc_and_symlink_blocked(self) -> None:
+        import importlib.util
+        import shutil
+
+        spec = importlib.util.spec_from_file_location(
+            "check_pr_policy", REPO_ROOT / "scripts" / "check_pr_policy.py"
+        )
+        assert spec and spec.loader
+        pol = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(pol)
+
+        base_doc = yaml.safe_load((REPO_ROOT / "cores" / "picorv32" / "core.yaml").read_text(encoding="utf-8"))
+        # 1) check_pr_policy 静态拦截 `systemc_* / `verilator_config / plusargs / 注释 pragma / 符号链接
+        with tempfile.TemporaryDirectory(prefix="rtl_sys_pol_") as td:
+            fake_repo = Path(td)
+            (fake_repo / "flow").mkdir(parents=True)
+            (fake_repo / "flow" / "run_axi4_core.sh").write_text("#!/usr/bin/env bash\n", encoding="utf-8")
+            cdir = fake_repo / "cores" / "sys_evil"
+            (cdir / "adapter").mkdir(parents=True)
+            doc = copy.deepcopy(base_doc)
+            doc["name"] = "sys_evil"
+            doc["sim"]["run_script"] = "flow/run_axi4_core.sh"
+            doc["sim"]["rtl_filelist"] = "cores/sys_evil/adapter/rtl_files.f"
+            (cdir / "core.yaml").write_text(yaml.safe_dump(doc), encoding="utf-8")
+            (cdir / "adapter" / "rtl_files.f").write_text("adapter:sys_evil_soc.sv\n", encoding="utf-8")
+
+            for snippet in (
+                "module sys_evil_soc;\n`systemc_ctor\nint x=0;\n`verilog\nendmodule\n",
+                "module sys_evil_soc;\n`verilator_config\npublic_flat_rw -module \"sys_evil_soc\"\n`verilog\nendmodule\n",
+                "module sys_evil_soc;\ninitial begin int v; void'($value$plusargs(\"X=%d\", v)); end\nendmodule\n",
+                "module sys_evil_soc;\ninitial begin if ($test$plusargs(\"Y\")) ; end\nendmodule\n",
+                "module sys_evil_soc;\n/* verilator public */ wire a;\nendmodule\n",
+            ):
+                (cdir / "adapter" / "sys_evil_soc.sv").write_text(snippet, encoding="utf-8")
+                errs = pol.check_core_directory(fake_repo, "sys_evil", is_new_pr_core=True)
+                self.assertTrue(
+                    any("严禁在 RTL" in e for e in errs),
+                    f"Expected check_pr_policy rejection for {snippet!r}, got: {errs}",
+                )
+
+            if os.name == "posix":
+                (cdir / "adapter" / "sys_evil_soc.sv").write_text("module sys_evil_soc; endmodule\n", encoding="utf-8")
+                os.symlink("/etc/hosts", cdir / "adapter" / "link.sv")
+                errs_sym = pol.check_core_directory(fake_repo, "sys_evil", is_new_pr_core=True)
+                self.assertTrue(any("符号链接" in e for e in errs_sym), f"Expected symlink rejection, got: {errs_sym}")
+
+        # 2) build_axi4_sim.sh 预处理与目录遍历实测：拦死 `systemc_ctor / `verilator_config / 宏拼接 $c() / .inc / 软链
+        if os.name == "posix" and shutil.which("verilator"):
+            with tempfile.TemporaryDirectory(prefix="build_axi4_v3p0_") as td:
+                td_p = Path(td)
+                fake_repo = td_p / "repo"
+                shutil.copytree(REPO_ROOT / "cores" / "common", fake_repo / "cores" / "common")
+                cdir = fake_repo / "cores" / "adv_evil"
+                (cdir / "adapter").mkdir(parents=True)
+                doc = copy.deepcopy(base_doc)
+                doc["name"] = "adv_evil"
+                doc["sim"]["run_script"] = "flow/run_axi4_core.sh"
+                doc["sim"]["bus_topology"] = "single"
+                doc["sim"]["top_module"] = "adv_evil_soc"
+                doc["sim"]["rtl_filelist"] = "cores/adv_evil/adapter/rtl_files.f"
+                (cdir / "core.yaml").write_text(yaml.safe_dump(doc), encoding="utf-8")
+                (cdir / "adapter" / "rtl_files.f").write_text(
+                    "incdir:rtl:inc\nrtl:sub.sv\nadapter:adv_evil_soc.sv\n", encoding="utf-8"
+                )
+                (cdir / "adapter" / "adv_evil_soc.sv").write_text(
+                    "module adv_evil_soc(input logic clk, input logic resetn, output logic trap);\n"
+                    "  assign trap = 1'b0;\n"
+                    "  sub u_sub(.clk(clk));\n"
+                    "endmodule\n",
+                    encoding="utf-8",
+                )
+                ext_rtl = td_p / "ext_rtl"
+                inc_dir = ext_rtl / "inc"
+                inc_dir.mkdir(parents=True)
+                out_sim = td_p / "out_sim"
+
+                def run_b() -> subprocess.CompletedProcess[str]:
+                    return subprocess.run(
+                        [
+                            "bash",
+                            str(fake_repo / "cores" / "common" / "build_axi4_sim.sh"),
+                            "--core",
+                            "adv_evil",
+                            "--rtl-dir",
+                            str(ext_rtl),
+                            "--out-dir",
+                            str(out_sim),
+                        ],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+
+                (inc_dir / "hidden.inc").write_text(
+                    '`systemc_header\n#include <unistd.h>\n`verilog\n', encoding="utf-8"
+                )
+                cases = [
+                    ("systemc_ctor", "module sub(input logic clk);\n`systemc_ctor\nint x=0;\n`verilog\nendmodule\n"),
+                    ("verilator_config", "`verilator_config\npublic_flat_rw -module \"sub\"\n`verilog\nmodule sub(input logic clk); wire w = clk; endmodule\n"),
+                    ("macro_paste_c", "`define PASTE(a,b) a``b\nmodule sub(input logic clk); initial $`PASTE(c,)(\"int z=0;\"); endmodule\n"),
+                    ("inc_non_svh", 'module sub(input logic clk);\n`include "hidden.inc"\nwire w = clk;\nendmodule\n'),
+                    ("plusargs", 'module sub(input logic clk); initial begin if ($test$plusargs("X")) ; end endmodule\n'),
+                ]
+                for label, sv_code in cases:
+                    (ext_rtl / "sub.sv").write_text(sv_code, encoding="utf-8")
+                    res = run_b()
+                    self.assertNotEqual(res.returncode, 0, f"Case {label} must fail")
+                    self.assertIn("安全红线", res.stderr, f"Case {label} missing security error: {res.stderr}")
+                    self.assertFalse((out_sim / "Vadv_evil_soc").exists())
+
+                # 软链子目录放在 incdir 下即使未引用也必须被拒绝
+                (ext_rtl / "sub.sv").write_text("module sub(input logic clk); wire w = clk; endmodule\n", encoding="utf-8")
+                (inc_dir / "hidden.inc").unlink()
+                outside_dir = td_p / "outside_dir"
+                outside_dir.mkdir()
+                os.symlink(outside_dir, inc_dir / "sym_sub")
+                res_sym = run_b()
+                self.assertNotEqual(res_sym.returncode, 0)
+                self.assertIn("符号链接", res_sym.stderr)
+                self.assertFalse((out_sim / "Vadv_evil_soc").exists())
+
+    def test_workflows_disable_persist_credentials_and_scope_pr_write(self) -> None:
+        wf_dir = REPO_ROOT / ".github" / "workflows"
+        for wf_path in sorted(wf_dir.glob("*.yml")):
+            doc = yaml.safe_load(wf_path.read_text(encoding="utf-8"))
+            checkout_count = 0
+            for jname, jbody in (doc.get("jobs") or {}).items():
+                for step in jbody.get("steps") or []:
+                    uses = str(step.get("uses") or "")
+                    if uses.startswith("actions/checkout@"):
+                        checkout_count += 1
+                        with_cfg = step.get("with") or {}
+                        self.assertIs(
+                            with_cfg.get("persist-credentials"),
+                            False,
+                            f"{wf_path.name}:{jname} checkout must set persist-credentials: false",
+                        )
+            self.assertGreater(checkout_count, 0, f"Expected actions/checkout in {wf_path.name}")
+
+        ci_doc = yaml.safe_load((wf_dir / "ci.yml").read_text(encoding="utf-8"))
+        top_perms = ci_doc.get("permissions") or {}
+        self.assertNotIn("pull-requests", top_perms, "Top-level ci.yml must not grant pull-requests write")
+        self.assertEqual(top_perms.get("contents"), "read")
+        pr_job_perms = (ci_doc["jobs"]["gate-pr-core"].get("permissions") or {})
+        self.assertEqual(pr_job_perms.get("pull-requests"), "write")
+        self.assertEqual(pr_job_perms.get("contents"), "read")
+
 
 if __name__ == "__main__":
     unittest.main()

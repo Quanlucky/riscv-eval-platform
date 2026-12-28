@@ -1219,6 +1219,74 @@ class TestSandboxSecurityHardening(unittest.TestCase):
                 time.sleep(0.05)
             self.assertFalse(qw._pid_is_alive(gc_pid), f"Grandchild process {gc_pid} leaked after job timeout!")
 
+    def test_sandbox_masks_workspace_git_metadata(self) -> None:
+        import yaml  # noqa: PLC0415
+
+        with tempfile.TemporaryDirectory(prefix="sb_gitmask_") as td:
+            root = Path(td).resolve()
+            sim_file = root / "Vpicorv32_soc"
+            sim_file.write_bytes(b"\x7fELF")
+            out_root = root / "out"
+            out_root.mkdir()
+            sb_cfg = sb.SandboxConfig(mode="docker", image="riscv-eval-sandbox:test")
+
+            # 1) 真实主仓（含 .git 目录）下 build_docker_test_cmd 必须追加 /workspace/.git 只读空 tmpfs 遮蔽
+            cmd, _ = sb.build_docker_test_cmd(
+                cfg=sb_cfg,
+                repo_root=REPO_ROOT,
+                run_script=REPO_ROOT / "flow" / "run_picorv32.sh",
+                test_dir=REPO_ROOT / "bench" / "custom" / "m_edge",
+                test_name="m_edge",
+                scaled_cycles=100000,
+                work_out_root=out_root,
+                core_name="picorv32",
+                core_env={},
+                exec_env={"PICORV32_SIM": str(sim_file)},
+            )
+            ws_v_idx = next(i for i in range(len(cmd) - 1) if cmd[i] == "-v" and cmd[i + 1].endswith(":/workspace:ro"))
+            mask_arg = "--tmpfs=/workspace/.git:ro,nosuid,nodev,mode=0555,size=64k"
+            self.assertIn(mask_arg, cmd)
+            self.assertGreater(cmd.index(mask_arg), ws_v_idx)
+
+            # 2) build_sim_in_sandbox 对含 .git 的仓库同样追加 /workspace/.git 遮蔽
+            fake_repo = root / "fake_repo"
+            (fake_repo / ".git").mkdir(parents=True)
+            (fake_repo / ".git" / "config").write_text("[http]\n\textraheader = SECRET\n", encoding="utf-8")
+            (fake_repo / "cores" / "common").mkdir(parents=True)
+            (fake_repo / "cores" / "common" / "build_axi4_sim.sh").write_text("#!/usr/bin/env bash\n", encoding="utf-8")
+            (fake_repo / "cores" / "mask_core" / "adapter").mkdir(parents=True)
+            (fake_repo / "cores" / "mask_core" / "adapter" / "rtl_files.f").write_text(
+                "adapter:mask_core_soc.sv\n", encoding="utf-8"
+            )
+            doc = yaml.safe_load((REPO_ROOT / "cores" / "picorv32" / "core.yaml").read_text(encoding="utf-8"))
+            doc["name"] = "mask_core"
+            doc["source"]["local_env"] = "MASK_CORE_DIR"
+            (fake_repo / "cores" / "mask_core" / "core.yaml").write_text(yaml.safe_dump(doc), encoding="utf-8")
+            rtl_dir = root / "rtl"
+            rtl_dir.mkdir()
+
+            seen_cmd: list[list[str]] = []
+
+            def fake_exec(c, cname, docker_bin, timeout_s):
+                seen_cmd.append(list(c))
+                out_bin = fake_repo / "build" / ".sandbox_sim" / "mask_core" / "Vmask_core_soc"
+                out_bin.parent.mkdir(parents=True, exist_ok=True)
+                out_bin.write_bytes(b"\x7fELF")
+                return sb.SandboxExecResult(returncode=0, stdout="", stderr="")
+
+            with mock.patch("sandbox.verify_sandbox_ready", return_value=(True, "mock-docker")), \
+                 mock.patch("sandbox.resolve_effective_docker_bin", return_value="docker"), \
+                 mock.patch("sandbox.execute_docker_command", side_effect=fake_exec):
+                ok_b, _, _ = sb.build_sim_in_sandbox(
+                    core_name="mask_core",
+                    cfg=sb_cfg,
+                    rtl_dir=rtl_dir,
+                    repo_root=fake_repo,
+                )
+            self.assertTrue(ok_b)
+            self.assertEqual(len(seen_cmd), 1)
+            self.assertIn(mask_arg, seen_cmd[0])
+
 
 if __name__ == "__main__":
     unittest.main()

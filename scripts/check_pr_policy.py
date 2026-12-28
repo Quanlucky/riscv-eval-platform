@@ -105,10 +105,15 @@ FORGED_HOST_OBFUSCATED_RE = re.compile(
 SIM_MAIN_FORBIDDEN_IO_RE = re.compile(
     r"\b(printf|fprintf|sprintf|snprintf|puts|fputs|putchar|cout|cerr|ofstream|fopen|system|popen|exec[lv]|fork)\b"
 )
+RTL_FORBIDDEN_RAW_PRIMITIVE_RE = re.compile(r"(?://|/\*)\s*verilator[\s_]+public(?:_[a-z_]+)?\b")
 RTL_FORBIDDEN_PRIMITIVE_RE = re.compile(
-    r"(\$c(?:32|64)?\s*\(|\b(?:import|export)\s+\"DPI(?:-C)?\"|\$system\s*\("
+    r"(\$c(?:32|64)?\s*\("
+    r"|`(?:systemc_header|systemc_imp_header|systemc_interface|systemc_ctor|systemc_dtor|systemc_implementation|verilator_config)\b"
+    r"|\b(?:import|export)\s+\"DPI(?:-C)?\""
+    r"|\$system\s*\("
     r"|\$(?:fopen|fclose|fdump|fgets|fscanf|fread|fwrite|fdisplay|fstrobe|fmonitor|readmem[bh]|writemem[bh])\b"
-    r"|verilator[\s_]+public)"
+    r"|\$(?:value|test)\$plusargs\b"
+    r"|verilator[\s_]+public(?:_[a-z_]+)?\b)"
 )
 RTL_UNSAFE_INCLUDE_RE = re.compile(r"`include\s+[\"<]([^\">]+)[\">]")
 
@@ -329,7 +334,15 @@ def check_core_directory(
                             f"cores/{core_name}/core.yaml: sim.env['{ek}']='{raw_v}' 包含非法路径、参数或字符注入"
                         )
 
-    # 2. adapter/ 防伪造与受控 TCB 审计
+    # 2. adapter/ 防伪造与受控 TCB 审计（同步禁止任何符号链接）
+    for cur_root, dirnames, filenames in os.walk(core_dir, topdown=True, followlinks=False):
+        cur_p = Path(cur_root)
+        for name in list(dirnames) + list(filenames):
+            ep = cur_p / name
+            if os.path.islink(ep):
+                rel_sym = ep.relative_to(repo_root).as_posix()
+                errors.append(f"{rel_sym}: 参赛核目录严禁包含符号链接")
+
     adapter_dir = core_dir / "adapter"
     flist_path = adapter_dir / "rtl_files.f"
     if adapter_dir.is_dir():
@@ -342,7 +355,7 @@ def check_core_directory(
             )
 
         for fp in sorted(adapter_dir.rglob("*")):
-            if not fp.is_file():
+            if os.path.islink(fp) or not fp.is_file():
                 continue
             rel_fp = fp.relative_to(repo_root).as_posix()
             if is_new_pr_core and (
@@ -359,6 +372,11 @@ def check_core_directory(
             elif any(k in txt for k in ("axi4_soc_base.hpp", "sim_soc_base.hpp", "axi4_template/sim_main_")):
                 uses_shared_base = True
             if fp.suffix.lower() in ALLOWED_RTL_FILELIST_EXTS:
+                m_raw_prim = RTL_FORBIDDEN_RAW_PRIMITIVE_RE.search(txt)
+                if m_raw_prim:
+                    errors.append(
+                        f"{rel_fp}: 严禁在 RTL 源码中使用宿主机代码/文件交互原语 '{m_raw_prim.group(0)}'"
+                    )
                 no_blk = re.sub(r"/\*.*?\*/", " ", txt, flags=re.S)
                 no_cmt = re.sub(r"//[^\n]*", "", no_blk)
                 m_prim = RTL_FORBIDDEN_PRIMITIVE_RE.search(no_cmt)

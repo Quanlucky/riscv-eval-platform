@@ -507,6 +507,20 @@ def _container_mount_arg(
     return f"{host_str}:{container_path}:{mode}"
 
 
+def _workspace_git_mask_args(repo_root: Path, docker_bin: str = DEFAULT_DOCKER_BIN) -> list[str]:
+    """当宿主机仓库存在 .git 时，用只读空 tmpfs（或只读空文件）物理遮蔽容器内 /workspace/.git，
+    阻断 .git/config 中可能残留的令牌或凭据暴露给沙箱进程。
+    """
+    git_entry = repo_root.resolve() / ".git"
+    if not git_entry.exists() and not git_entry.is_symlink():
+        return []
+    if git_entry.is_dir():
+        return ["--tmpfs=/workspace/.git:ro,nosuid,nodev,mode=0555,size=64k"]
+    if not _is_windows_docker_cli(docker_bin) and Path("/dev/null").exists():
+        return ["-v", "/dev/null:/workspace/.git:ro"]
+    return []
+
+
 def build_docker_test_cmd(
     *,
     cfg: SandboxConfig,
@@ -716,6 +730,8 @@ def build_docker_test_cmd(
 
     for m in mounts:
         cmd.extend(["-v", m])
+        if m.endswith(":/workspace:ro"):
+            cmd.extend(_workspace_git_mask_args(repo_res, docker_bin=eff_docker_bin))
     for ek, ev in sorted(container_env.items()):
         cmd.extend(["-e", f"{ek}={ev}"])
 
@@ -1052,6 +1068,7 @@ def build_sim_in_sandbox(
 
     cmd.extend([
         "-v", _container_mount_arg(repo_root, "/workspace", readonly=True, docker_bin=eff_docker_bin),
+        *_workspace_git_mask_args(repo_root, docker_bin=eff_docker_bin),
         "-v", _container_mount_arg(host_rtl, "/ext_rtl", readonly=True, docker_bin=eff_docker_bin),
         "-v", _container_mount_arg(target_dir, "/sim_out", readonly=False, docker_bin=eff_docker_bin),
         "-e", "HOME=/tmp",
@@ -1122,6 +1139,7 @@ def run_sandbox_selftest(
                 f"--tmpfs=/tmp:rw,nosuid,nodev,mode=1777,size={tmpfs_mb}m",
                 f"--tmpfs=/scratch:rw,nosuid,nodev,mode=1777,size={disk_mb}m",
                 "-v", _container_mount_arg(REPO_ROOT, "/workspace", readonly=True, docker_bin=eff_docker_bin),
+                *_workspace_git_mask_args(REPO_ROOT, docker_bin=eff_docker_bin),
                 "-v", _container_mount_arg(Path(td), "/out", readonly=False, docker_bin=eff_docker_bin),
                 "-w", "/workspace",
                 image,
@@ -1262,6 +1280,18 @@ def run_sandbox_selftest(
             expect_nonzero=True,
         )
     )
+
+    # 7. .git 元数据遮蔽验证：确认容器内无法读取宿主机 /workspace/.git/config
+    if (REPO_ROOT / ".git").exists():
+        cases.append(
+            _run_probe(
+                name="git_metadata_masking",
+                desc="验证 /workspace/.git 被只读空 tmpfs 遮蔽，阻断 .git/config 凭据暴露",
+                shell_code="test ! -e /workspace/.git/config && test ! -e /workspace/.git/HEAD",
+                expect_violation=None,
+                expect_nonzero=False,
+            )
+        )
 
     overall = all(c["passed"] for c in cases)
     return {
