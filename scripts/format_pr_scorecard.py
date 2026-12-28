@@ -30,6 +30,23 @@ from typing import Any
 HIDDEN_ALIAS_RE = re.compile(r"^hidden_(?:perf|func)_\d{2,}$")
 
 
+def _sanitize_md_inline(text: Any, max_len: int = 140) -> str:
+    """清洗写入 Markdown 表格与正文的非受控文本，防止表格破坏、HTML 注释/标签注入及 @mention 滥发。"""
+    s = re.sub(r"[\x00-\x1f\x7f]+", " ", str(text or "")).strip()
+    if not s:
+        return "-"
+    if len(s) > max_len:
+        s = s[: max(1, max_len - 3)] + "..."
+    s = (
+        s.replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace("|", "\\|")
+        .replace("`", "'")
+        .replace("@", "@\u200b")
+    )
+    return s
+
+
 def _safe_float_score(raw: Any) -> float | None:
     if raw is None or isinstance(raw, bool):
         return None
@@ -137,7 +154,7 @@ def render_scorecard(
         raw = tr.get("reason") or "-"
         if _is_hidden_row(r, tr) and st not in ("PASS", "SKIP_INCOMPATIBLE", "SKIP_FUNC_GATE"):
             return "hidden test failed (details redacted)"
-        return raw
+        return _sanitize_md_inline(raw, max_len=140)
 
     cert = target_lb.get("certification", "UNVERIFIED")
     if cert == "CERTIFIED":
@@ -201,8 +218,10 @@ def render_scorecard(
     perf_basis = target_lb.get("perf_basis") or ("perf_bench" if perf_rows else "all_common_fallback")
     is_perf_fallback = (len(perf_rows) == 0) or (perf_basis != "perf_bench")
     marker_line = comment_marker.strip() or f"<!-- riscv-eval-scorecard:{target_core} -->"
+    safe_target_disp = _sanitize_md_inline(target_lb.get("display_name", target_core), max_len=100)
+    safe_base_disp = _sanitize_md_inline(base_lb.get("display_name", baseline) if base_lb else baseline, max_len=100)
     if is_perf_fallback:
-        heading = f"## 📋 PR 初审评测成绩单：`{target_core}` ({target_lb.get('display_name', target_core)})"
+        heading = f"## 📋 PR 初审评测成绩单：`{target_core}` ({safe_target_disp})"
         composite_label = "**综合参考分 (`Composite`, 功能集回退)**"
         composite_note = "基于公开功能集周期比回退估算（未含私有性能基准，非正式总榜分）"
         perf_note = f"未挂载性能基准组（`0` 项），暂按公开功能集公共周期比回退参考（本核 {perf_ratio_s}）"
@@ -212,7 +231,7 @@ def render_scorecard(
             "> ℹ️ **评测阶段说明**：本次运行未挂载私有性能基准集（性能组 `0` 项，例如外部 Fork PR 阶段出于防作弊隔离不注入私有 Secrets）。下表综合分与速度分仅为基于公开 L1 功能测试周期比的**初审回退参考分**，不代表正式性能总榜成绩；PR 经审核并入 `main` 后，平台将自动挂载私有性能基准集运行完整正式打榜并回帖正式成绩单。",
         ]
     else:
-        heading = f"## 🏆 自动打榜评测成绩单：`{target_core}` ({target_lb.get('display_name', target_core)})"
+        heading = f"## 🏆 自动打榜评测成绩单：`{target_core}` ({safe_target_disp})"
         composite_label = "**综合总分 (`Composite`)**"
         composite_note = "`65% 同频速度 + 25% 功能合规 + 10% 代码密度`（超 `100` 即优于基线）"
         perf_note = f"严格基于 `{len(perf_rows)}` 项性能组几何平均周期比（本核 {perf_ratio_s}，越低越快）"
@@ -223,7 +242,7 @@ def render_scorecard(
         marker_line,
         heading,
         "",
-        f"- **对比基线核**：`{baseline}`（{base_lb.get('display_name', baseline) if base_lb else baseline}，基线标杆 = `100.0 分` / `1.00x`）",
+        f"- **对比基线核**：`{baseline}`（{safe_base_disp}，基线标杆 = `100.0 分` / `1.00x`）",
         f"- **标准榜归属分榜**：`{std_cls}` 标准榜（统一 `-O2` 编译 · 统一 MMIO `TIMER_MTIME` 计时）",
         f"- **硬件 ISA 探针**：{probe_str}",
         *([prov_header_line] if prov_header_line else []),

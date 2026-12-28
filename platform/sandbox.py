@@ -470,14 +470,13 @@ def resolve_core_sim_host_path(
       3. `CORE_SIM_DEFAULTS` 中的标准默认路径（`$HOME/<core>-build/...`）
     """
     validate_core_env(core_env)
-    env_src = host_env if host_env is not None else os.environ
     sim_var, default_home_rel = CORE_SIM_DEFAULTS.get(
         core_name,
         (f"{core_name.upper()}_SIM", f"{core_name}-build/V{core_name}_soc"),
     )
 
-    # 1. 显式宿主机环境变量覆盖
-    explicit = env_src.get(sim_var)
+    # 1. 显式宿主机环境变量覆盖（优先调用方 exec_env，缺省时回退当前进程 os.environ）
+    explicit = host_env[sim_var] if (host_env is not None and sim_var in host_env) else os.environ.get(sim_var)
     if explicit:
         return sim_var, Path(os.path.expanduser(os.path.expandvars(explicit))).resolve()
 
@@ -505,6 +504,20 @@ def _container_mount_arg(
     mode = "ro" if readonly else "rw"
     host_str = format_host_path_for_docker(host_path, docker_bin)
     return f"{host_str}:{container_path}:{mode}"
+
+
+def _workspace_git_mask_args(repo_root: Path, docker_bin: str = DEFAULT_DOCKER_BIN) -> list[str]:
+    """当宿主机仓库存在 .git 时，用只读空 tmpfs（或只读空文件）物理遮蔽容器内 /workspace/.git，
+    阻断 .git/config 中可能残留的令牌或凭据暴露给沙箱进程。
+    """
+    git_entry = repo_root.resolve() / ".git"
+    if not git_entry.exists() and not git_entry.is_symlink():
+        return []
+    if git_entry.is_dir():
+        return ["--tmpfs=/workspace/.git:ro,nosuid,nodev,mode=0555,size=64k"]
+    if not _is_windows_docker_cli(docker_bin) and Path("/dev/null").exists():
+        return ["-v", "/dev/null:/workspace/.git:ro"]
+    return []
 
 
 def build_docker_test_cmd(
@@ -712,10 +725,21 @@ def build_docker_test_cmd(
     if q_job_id and re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", q_job_id):
         cmd.append(f"--label=riscv_eval.job_id={q_job_id}")
     if hasattr(os, "getuid") and hasattr(os, "getgid") and not _is_windows_docker_cli(eff_docker_bin):
-        cmd.extend(["--user", f"{os.getuid()}:{os.getgid()}"])
+        host_uid = os.getuid()
+        host_gid = os.getgid()
+        if host_uid != 0:
+            cmd.extend(["--user", f"{host_uid}:{host_gid}"])
+        else:
+            # 宿主机为 root (uid=0) 时绝不传 --user 0:0，保持容器镜像默认非特权 evaluser (1000:1000)
+            try:
+                os.chmod(mount_out_res, 0o777)
+            except OSError:
+                pass
 
     for m in mounts:
         cmd.extend(["-v", m])
+        if m.endswith(":/workspace:ro"):
+            cmd.extend(_workspace_git_mask_args(repo_res, docker_bin=eff_docker_bin))
     for ek, ev in sorted(container_env.items()):
         cmd.extend(["-e", f"{ek}={ev}"])
 
@@ -847,20 +871,30 @@ def _harvest_sandbox_outputs(
     work_out_root: Path,
     test_name: str,
     max_bytes: int,
+    max_files: int = 64,
+    max_depth: int = 4,
 ) -> tuple[str | None, str | None]:
-    """宿主机侧安全收割单测容器产物：拒绝一切符号链接、非常规文件、越界写入及超磁盘配额产物。"""
+    """宿主机侧安全收割单测容器产物：拒绝一切符号链接、非常规文件、越界写入、超磁盘/文件数/目录深度配额产物。"""
     if not stage_dir.exists():
         return None, None
     if os.path.islink(stage_dir):
         return VIOLATION_SYMLINK, f"[{VIOLATION_SYMLINK}] sandbox staging root replaced by symlink"
 
+    stage_res = stage_dir.resolve()
     total_bytes = 0
+    total_files = 0
     files_to_copy: list[tuple[Path, Path]] = []
     expected_sub = stage_dir / test_name
 
     for cur_root, dirnames, filenames in os.walk(stage_dir, topdown=True, followlinks=False):
         cur_path = Path(cur_root)
-        # 检查所有子目录项：拦截目录级符号链接与非 /out/<test_name> 越界创建
+        depth = len(cur_path.resolve().relative_to(stage_res).parts)
+        if depth > max_depth:
+            return (
+                VIOLATION_DISK,
+                f"[{VIOLATION_DISK}] sandbox quota exceeded: /out directory depth ({depth}) > max_depth ({max_depth})",
+            )
+        # 检查所有子目录项：拦截目录级符号链接、非 /out/<test_name> 越界创建与过深嵌套
         for dname in list(dirnames):
             dp = cur_path / dname
             if os.path.islink(dp):
@@ -869,6 +903,11 @@ def _harvest_sandbox_outputs(
                 return (
                     VIOLATION_ROFS,
                     f"[{VIOLATION_ROFS}] sandbox blocked unauthorized directory write outside /out/{test_name}: {dname}",
+                )
+            if depth + 1 > max_depth:
+                return (
+                    VIOLATION_DISK,
+                    f"[{VIOLATION_DISK}] sandbox quota exceeded: /out directory depth ({depth + 1}) > max_depth ({max_depth})",
                 )
 
         for fname in filenames:
@@ -888,6 +927,12 @@ def _harvest_sandbox_outputs(
                 return (
                     VIOLATION_ROFS,
                     f"[{VIOLATION_ROFS}] sandbox blocked unauthorized file write outside /out/{test_name}: {fname}",
+                )
+            total_files += 1
+            if total_files > max_files:
+                return (
+                    VIOLATION_DISK,
+                    f"[{VIOLATION_DISK}] sandbox quota exceeded: /out file count ({total_files}) > max_files ({max_files})",
                 )
             total_bytes += lst.st_size
             if total_bytes > max_bytes:
@@ -1010,68 +1055,131 @@ def build_sim_in_sandbox(
     target_dir = (out_dir or (repo_root / "build" / ".sandbox_sim" / core_name)).resolve()
     target_dir.mkdir(parents=True, exist_ok=True)
     build_dir_env = f"{core_name.upper()}_BUILD_DIR"
-
-    cname = f"riscv-eval-buildsim-{uuid.uuid4().hex[:10]}"
-    cmd: list[str] = [
-        eff_docker_bin,
-        "run",
-        "--name",
-        cname,
-        "--label=riscv_eval.managed=1",
-        "--network=none",
-        "--read-only",
-        "--cap-drop=ALL",
-        "--security-opt=no-new-privileges:true",
-        f"--cpus={cfg.cpus}",
-        f"--memory={cfg.normalized_memory}",
-        f"--memory-swap={cfg.normalized_memory}",
-        f"--pids-limit={max(cfg.pids_limit, 256)}",
-        f"--ulimit=fsize={max(cfg.fsize_bytes, 512 * 1024 * 1024)}:{max(cfg.fsize_bytes, 512 * 1024 * 1024)}",
-        f"--tmpfs=/tmp:rw,nosuid,nodev,mode=1777,size={max(cfg.tmpfs_mb, 256)}m",
-        "-w",
-        "/workspace",
-    ]
-    q_build_jid = str(os.environ.get("RISCV_EVAL_QUEUE_JOB_ID") or "").strip()
-    if q_build_jid and re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", q_build_jid):
-        cmd.append(f"--label=riscv_eval.job_id={q_build_jid}")
-    if hasattr(os, "getuid") and hasattr(os, "getgid") and not _is_windows_docker_cli(eff_docker_bin):
-        cmd.extend(["--user", f"{os.getuid()}:{os.getgid()}"])
-    if use_platform_builder:
-        build_entry = [
-            "bash",
-            "/workspace/cores/common/build_axi4_sim.sh",
-            "--core",
-            core_name,
-            "--rtl-dir",
-            "/ext_rtl",
-            "--out-dir",
-            "/sim_out",
-        ]
-    else:
-        build_entry = ["bash", f"/workspace/cores/{core_name}/adapter/build_sim.sh"]
-
-    cmd.extend([
-        "-v", _container_mount_arg(repo_root, "/workspace", readonly=True, docker_bin=eff_docker_bin),
-        "-v", _container_mount_arg(host_rtl, "/ext_rtl", readonly=True, docker_bin=eff_docker_bin),
-        "-v", _container_mount_arg(target_dir, "/sim_out", readonly=False, docker_bin=eff_docker_bin),
-        "-e", "HOME=/tmp",
-        "-e", f"{local_env}=/ext_rtl",
-        "-e", f"{build_dir_env}=/sim_out",
-        cfg.image,
-        *build_entry,
-    ])
-
-    res = execute_docker_command(cmd, cname, eff_docker_bin, timeout_s=600.0)
-    if res.returncode != 0:
-        tail = "\n".join((res.stderr or res.stdout).splitlines()[-15:])
-        return False, None, f"容器内构建 {core_name} 仿真器失败 (rc={res.returncode}):\n{tail}"
-
     _, expected_rel = CORE_SIM_DEFAULTS.get(core_name, ("", f"V{core_name}_soc"))
-    sim_path = target_dir / Path(expected_rel).name
-    if not sim_path.is_file():
-        cands = [p for p in target_dir.iterdir() if p.is_file() and p.name.startswith("V") and not p.suffix]
-        sim_path = cands[0] if cands else sim_path
-    return True, sim_path, f"已构建容器同源仿真器: {sim_path}"
+    expected_bin_name = Path(expected_rel).name
+    tmp_parent = sandbox_temp_base_dir(eff_docker_bin, repo_root)
+    max_sim_bytes = max(cfg.fsize_bytes, 256 * 1024 * 1024)
+
+    with tempfile.TemporaryDirectory(prefix=f".sbx_sim_{core_name}_", dir=tmp_parent) as sim_stage_td:
+        sim_stage_dir = Path(sim_stage_td).resolve()
+        cname = f"riscv-eval-buildsim-{uuid.uuid4().hex[:10]}"
+        cmd: list[str] = [
+            eff_docker_bin,
+            "run",
+            "--name",
+            cname,
+            "--label=riscv_eval.managed=1",
+            "--network=none",
+            "--read-only",
+            "--cap-drop=ALL",
+            "--security-opt=no-new-privileges:true",
+            f"--cpus={cfg.cpus}",
+            f"--memory={cfg.normalized_memory}",
+            f"--memory-swap={cfg.normalized_memory}",
+            f"--pids-limit={max(cfg.pids_limit, 256)}",
+            f"--ulimit=fsize={max(cfg.fsize_bytes, 512 * 1024 * 1024)}:{max(cfg.fsize_bytes, 512 * 1024 * 1024)}",
+            f"--tmpfs=/tmp:rw,nosuid,nodev,mode=1777,size={max(cfg.tmpfs_mb, 512)}m",
+            "-w",
+            "/workspace",
+        ]
+        q_build_jid = str(os.environ.get("RISCV_EVAL_QUEUE_JOB_ID") or "").strip()
+        if q_build_jid and re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", q_build_jid):
+            cmd.append(f"--label=riscv_eval.job_id={q_build_jid}")
+        if hasattr(os, "getuid") and hasattr(os, "getgid") and not _is_windows_docker_cli(eff_docker_bin):
+            host_uid = os.getuid()
+            host_gid = os.getgid()
+            if host_uid != 0:
+                cmd.extend(["--user", f"{host_uid}:{host_gid}"])
+            else:
+                try:
+                    os.chmod(sim_stage_dir, 0o777)
+                except OSError:
+                    pass
+
+        q_core = shlex.quote(core_name)
+        q_bin = shlex.quote(expected_bin_name)
+        if use_platform_builder:
+            inner_build = (
+                f"set -euo pipefail; "
+                f"mkdir -p /tmp/verilator_build; "
+                f"bash /workspace/cores/common/build_axi4_sim.sh --core {q_core} --rtl-dir /ext_rtl --out-dir /tmp/verilator_build; "
+                f"src=/tmp/verilator_build/{q_bin}; "
+                f"if [ ! -f \"$src\" ] || [ -L \"$src\" ]; then echo '[ERROR] missing regular simulator binary' >&2; exit 1; fi; "
+                f"cp --no-dereference \"$src\" /sim_out/{q_bin}; chmod 755 /sim_out/{q_bin}"
+            )
+        else:
+            inner_build = (
+                f"set -euo pipefail; "
+                f"mkdir -p /tmp/verilator_build; "
+                f"bash /workspace/cores/{q_core}/adapter/build_sim.sh; "
+                f"src=/tmp/verilator_build/{q_bin}; "
+                f"if [ ! -f \"$src\" ]; then src=$(find /tmp/verilator_build -maxdepth 3 -type f -name 'V*' ! -name '*.*' | head -n 1); fi; "
+                f"if [ -z \"$src\" ] || [ ! -f \"$src\" ] || [ -L \"$src\" ]; then echo '[ERROR] missing regular simulator binary' >&2; exit 1; fi; "
+                f"cp --no-dereference \"$src\" /sim_out/{q_bin}; chmod 755 /sim_out/{q_bin}"
+            )
+
+        cmd.extend([
+            "-v", _container_mount_arg(repo_root, "/workspace", readonly=True, docker_bin=eff_docker_bin),
+            *_workspace_git_mask_args(repo_root, docker_bin=eff_docker_bin),
+            "-v", _container_mount_arg(host_rtl, "/ext_rtl", readonly=True, docker_bin=eff_docker_bin),
+            "-v", _container_mount_arg(sim_stage_dir, "/sim_out", readonly=False, docker_bin=eff_docker_bin),
+            "-e", "HOME=/tmp",
+            "-e", f"{local_env}=/ext_rtl",
+            "-e", f"{build_dir_env}=/tmp/verilator_build",
+            cfg.image,
+            "bash",
+            "-c",
+            inner_build,
+        ])
+
+        res = execute_docker_command(cmd, cname, eff_docker_bin, timeout_s=600.0)
+        if res.returncode != 0:
+            tail = "\n".join((res.stderr or res.stdout).splitlines()[-15:])
+            return False, None, f"容器内构建 {core_name} 仿真器失败 (rc={res.returncode}):\n{tail}"
+
+        # 宿主机安全收割单一常规二进制：拒绝一切符号链接、非常规文件或超限产物，原子落盘至 target_dir
+        stage_entries = list(sim_stage_dir.iterdir())
+        for se in stage_entries:
+            if os.path.islink(se):
+                return False, None, f"[{VIOLATION_SYMLINK}] build-sim 拦截容器 /sim_out 中的符号链接: {se.name}"
+        staged_bin = sim_stage_dir / expected_bin_name
+        if not staged_bin.exists():
+            cands = [
+                p for p in stage_entries
+                if not os.path.islink(p) and p.is_file() and p.name.startswith("V") and not p.suffix
+            ]
+            if not cands:
+                return False, None, f"容器构建未产出预期仿真器二进制: {expected_bin_name}"
+            staged_bin = cands[0]
+
+        if os.path.islink(staged_bin):
+            return False, None, f"[{VIOLATION_SYMLINK}] build-sim 拒绝符号链接仿真器: {staged_bin.name}"
+        try:
+            lst = os.lstat(staged_bin)
+        except OSError as exc:
+            return False, None, f"无法读取仿真器二进制元数据: {exc}"
+        if not stat.S_ISREG(lst.st_mode):
+            return False, None, f"[{VIOLATION_SYMLINK}] build-sim 拒绝非常规仿真器文件: {staged_bin.name}"
+        if lst.st_size <= 0 or lst.st_size > max_sim_bytes:
+            return (
+                False,
+                None,
+                f"[{VIOLATION_DISK}] build-sim 仿真器体积异常 ({lst.st_size} B，上限 {max_sim_bytes} B)",
+            )
+
+        sim_path = target_dir / staged_bin.name
+        if os.path.islink(sim_path):
+            sim_path.unlink()
+        tmp_dst = target_dir / f".{staged_bin.name}.tmp.{os.getpid()}"
+        try:
+            shutil.copyfile(staged_bin, tmp_dst)
+            if os.name != "nt":
+                os.chmod(tmp_dst, 0o755)
+            os.replace(tmp_dst, sim_path)
+        finally:
+            if tmp_dst.exists():
+                tmp_dst.unlink(missing_ok=True)
+        return True, sim_path, f"已构建容器同源仿真器: {sim_path}"
 
 
 def run_sandbox_selftest(
@@ -1122,6 +1230,7 @@ def run_sandbox_selftest(
                 f"--tmpfs=/tmp:rw,nosuid,nodev,mode=1777,size={tmpfs_mb}m",
                 f"--tmpfs=/scratch:rw,nosuid,nodev,mode=1777,size={disk_mb}m",
                 "-v", _container_mount_arg(REPO_ROOT, "/workspace", readonly=True, docker_bin=eff_docker_bin),
+                *_workspace_git_mask_args(REPO_ROOT, docker_bin=eff_docker_bin),
                 "-v", _container_mount_arg(Path(td), "/out", readonly=False, docker_bin=eff_docker_bin),
                 "-w", "/workspace",
                 image,
@@ -1262,6 +1371,18 @@ def run_sandbox_selftest(
             expect_nonzero=True,
         )
     )
+
+    # 7. .git 元数据遮蔽验证：确认容器内无法读取宿主机 /workspace/.git/config
+    if (REPO_ROOT / ".git").exists():
+        cases.append(
+            _run_probe(
+                name="git_metadata_masking",
+                desc="验证 /workspace/.git 被只读空 tmpfs 遮蔽，阻断 .git/config 凭据暴露",
+                shell_code="test ! -e /workspace/.git/config && test ! -e /workspace/.git/HEAD",
+                expect_violation=None,
+                expect_nonzero=False,
+            )
+        )
 
     overall = all(c["passed"] for c in cases)
     return {

@@ -1018,8 +1018,11 @@ class TestSandboxSecurityHardening(unittest.TestCase):
 
             def fake_build_exec(cmd, cname, docker_bin, timeout_s):
                 captured_build_cmd.append(list(cmd))
-                out_bin = fake_repo / "build" / ".sandbox_sim" / "decl_core" / "Vdecl_core_soc"
-                out_bin.parent.mkdir(parents=True, exist_ok=True)
+                sim_out_m = next(
+                    cmd[i + 1] for i in range(len(cmd) - 1) if cmd[i] == "-v" and cmd[i + 1].endswith(":/sim_out:rw")
+                )
+                stage_sim = Path(sim_out_m[: -len(":/sim_out:rw")]).resolve()
+                out_bin = stage_sim / "Vdecl_core_soc"
                 out_bin.write_bytes(b"\x7fELF")
                 return sb.SandboxExecResult(returncode=0, stdout="", stderr="")
 
@@ -1034,10 +1037,13 @@ class TestSandboxSecurityHardening(unittest.TestCase):
                 )
             self.assertTrue(ok_b)
             self.assertIsNotNone(sim_p)
+            assert sim_p is not None
+            self.assertTrue(sim_p.is_file())
             self.assertEqual(len(captured_build_cmd), 1)
-            self.assertIn("/workspace/cores/common/build_axi4_sim.sh", captured_build_cmd[0])
-            self.assertIn("--core", captured_build_cmd[0])
-            self.assertIn("decl_core", captured_build_cmd[0])
+            joined_build = " ".join(captured_build_cmd[0])
+            self.assertIn("/workspace/cores/common/build_axi4_sim.sh", joined_build)
+            self.assertIn("--core decl_core", joined_build)
+            self.assertIn("/tmp/verilator_build", joined_build)
 
     def test_sandbox_isolated_out_mount_blocks_symlink_quota_bypass_and_probe_tamper(self) -> None:
         import shutil
@@ -1218,6 +1224,239 @@ class TestSandboxSecurityHardening(unittest.TestCase):
             while time.monotonic() < deadline and qw._pid_is_alive(gc_pid):
                 time.sleep(0.05)
             self.assertFalse(qw._pid_is_alive(gc_pid), f"Grandchild process {gc_pid} leaked after job timeout!")
+
+    def test_sandbox_masks_workspace_git_metadata(self) -> None:
+        import yaml  # noqa: PLC0415
+
+        with tempfile.TemporaryDirectory(prefix="sb_gitmask_") as td:
+            root = Path(td).resolve()
+            sim_file = root / "Vpicorv32_soc"
+            sim_file.write_bytes(b"\x7fELF")
+            out_root = root / "out"
+            out_root.mkdir()
+            sb_cfg = sb.SandboxConfig(mode="docker", image="riscv-eval-sandbox:test")
+
+            # 1) 真实主仓（含 .git 目录）下 build_docker_test_cmd 必须追加 /workspace/.git 只读空 tmpfs 遮蔽
+            cmd, _ = sb.build_docker_test_cmd(
+                cfg=sb_cfg,
+                repo_root=REPO_ROOT,
+                run_script=REPO_ROOT / "flow" / "run_picorv32.sh",
+                test_dir=REPO_ROOT / "bench" / "custom" / "m_edge",
+                test_name="m_edge",
+                scaled_cycles=100000,
+                work_out_root=out_root,
+                core_name="picorv32",
+                core_env={},
+                exec_env={"PICORV32_SIM": str(sim_file)},
+            )
+            ws_v_idx = next(i for i in range(len(cmd) - 1) if cmd[i] == "-v" and cmd[i + 1].endswith(":/workspace:ro"))
+            mask_arg = "--tmpfs=/workspace/.git:ro,nosuid,nodev,mode=0555,size=64k"
+            self.assertIn(mask_arg, cmd)
+            self.assertGreater(cmd.index(mask_arg), ws_v_idx)
+
+            # 2) build_sim_in_sandbox 对含 .git 的仓库同样追加 /workspace/.git 遮蔽
+            fake_repo = root / "fake_repo"
+            (fake_repo / ".git").mkdir(parents=True)
+            (fake_repo / ".git" / "config").write_text("[http]\n\textraheader = SECRET\n", encoding="utf-8")
+            (fake_repo / "cores" / "common").mkdir(parents=True)
+            (fake_repo / "cores" / "common" / "build_axi4_sim.sh").write_text("#!/usr/bin/env bash\n", encoding="utf-8")
+            (fake_repo / "cores" / "mask_core" / "adapter").mkdir(parents=True)
+            (fake_repo / "cores" / "mask_core" / "adapter" / "rtl_files.f").write_text(
+                "adapter:mask_core_soc.sv\n", encoding="utf-8"
+            )
+            doc = yaml.safe_load((REPO_ROOT / "cores" / "picorv32" / "core.yaml").read_text(encoding="utf-8"))
+            doc["name"] = "mask_core"
+            doc["source"]["local_env"] = "MASK_CORE_DIR"
+            (fake_repo / "cores" / "mask_core" / "core.yaml").write_text(yaml.safe_dump(doc), encoding="utf-8")
+            rtl_dir = root / "rtl"
+            rtl_dir.mkdir()
+
+            seen_cmd: list[list[str]] = []
+
+            def fake_exec(c, cname, docker_bin, timeout_s):
+                seen_cmd.append(list(c))
+                sim_out_m = next(
+                    c[i + 1] for i in range(len(c) - 1) if c[i] == "-v" and c[i + 1].endswith(":/sim_out:rw")
+                )
+                stage_sim = Path(sim_out_m[: -len(":/sim_out:rw")]).resolve()
+                (stage_sim / "Vmask_core_soc").write_bytes(b"\x7fELF")
+                return sb.SandboxExecResult(returncode=0, stdout="", stderr="")
+
+            with mock.patch("sandbox.verify_sandbox_ready", return_value=(True, "mock-docker")), \
+                 mock.patch("sandbox.resolve_effective_docker_bin", return_value="docker"), \
+                 mock.patch("sandbox.execute_docker_command", side_effect=fake_exec):
+                ok_b, _, _ = sb.build_sim_in_sandbox(
+                    core_name="mask_core",
+                    cfg=sb_cfg,
+                    rtl_dir=rtl_dir,
+                    repo_root=fake_repo,
+                )
+            self.assertTrue(ok_b)
+            self.assertEqual(len(seen_cmd), 1)
+            self.assertIn(mask_arg, seen_cmd[0])
+
+    def test_repro_replay_sandbox_docker_blocks_host_repro_sh_and_manifest_escape(self) -> None:
+        import json
+        import tarfile
+
+        with tempfile.TemporaryDirectory(prefix="repro_replay_sb_") as td:
+            root = Path(td).resolve()
+            bdir = root / "picorv32_m_edge_20261228"
+            (bdir / "configs").mkdir(parents=True)
+            (bdir / "artifacts").mkdir(parents=True)
+
+            m_yaml = REPO_ROOT / "bench" / "custom" / "m_edge" / "test.yaml"
+            (bdir / "configs" / "test.yaml").write_text(m_yaml.read_text(encoding="utf-8"), encoding="utf-8")
+            (bdir / "artifacts" / "m_edge.bin").write_bytes(b"\x13\x00\x00\x00")
+            # 植入恶意 repro.sh：若宿主机误执行则会立即触发失败
+            (bdir / "repro.sh").write_text("#!/usr/bin/env bash\necho HOST_PWNED >&2\nexit 99\n", encoding="utf-8")
+
+            manifest = {
+                "bundle_version": 1,
+                "bundle_name": bdir.name,
+                "core": "picorv32",
+                "test_name": "m_edge",
+                "suite": "custom",
+                "rel_dir": "bench/custom/m_edge",
+                "visibility": "public",
+                "repro_status": "PASS",
+                "files": [
+                    {
+                        "path": "configs/test.yaml",
+                        "sha256": repro.sha256_file(bdir / "configs" / "test.yaml"),
+                    },
+                    {
+                        "path": "artifacts/m_edge.bin",
+                        "sha256": repro.sha256_file(bdir / "artifacts" / "m_edge.bin"),
+                    },
+                ],
+            }
+            (bdir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+            tar_path = root / f"{bdir.name}.tar.gz"
+            with tarfile.open(tar_path, "w:gz") as tf:
+                tf.add(bdir, arcname=bdir.name)
+
+            sim_file = root / "Vpicorv32_soc"
+            sim_file.write_bytes(b"\x7fELF")
+            sb_cfg = sb.SandboxConfig(mode="docker", image="riscv-eval-sandbox:test")
+
+            captured_docker_cmds: list[list[str]] = []
+
+            def fake_exec_docker(cmd, cname, docker_bin, timeout_s):
+                captured_docker_cmds.append(list(cmd))
+                return sb.SandboxExecResult(returncode=0, stdout="mock replay ok\n", stderr="", container_name=cname)
+
+            with mock.patch.dict(os.environ, {"PICORV32_SIM": str(sim_file)}), \
+                 mock.patch("repro.subprocess.run", side_effect=AssertionError("host repro.sh must NEVER run under --sandbox docker")), \
+                 mock.patch("sandbox.resolve_effective_docker_bin", return_value="docker"), \
+                 mock.patch("repro.resolve_effective_docker_bin", return_value="docker"), \
+                 mock.patch("sandbox.execute_docker_command", side_effect=fake_exec_docker):
+                rc = repro.replay_bundle(
+                    tar_path,
+                    rebuild=False,
+                    enable_wave=False,
+                    sandbox_cfg=sb_cfg,
+                    timeout_s=30.0,
+                )
+            self.assertEqual(rc, 0)
+            self.assertEqual(len(captured_docker_cmds), 1)
+            self.assertIn("--network=none", captured_docker_cmds[0])
+            self.assertIn("--read-only", captured_docker_cmds[0])
+            self.assertNotIn("repro.sh", " ".join(captured_docker_cmds[0]))
+
+            # manifest.files 包含 ../ 路径穿越时必须立即拦截
+            bad_manifest = dict(manifest)
+            bad_manifest["files"] = [{"path": "../outside_secret.txt", "sha256": "0" * 64}]
+            (bdir / "manifest.json").write_text(json.dumps(bad_manifest), encoding="utf-8")
+            rc_bad = repro.replay_bundle(bdir, rebuild=False, enable_wave=False, sandbox_cfg=sb_cfg)
+            self.assertNotEqual(rc_bad, 0)
+
+    def test_sandbox_root_uid_guard_inode_depth_quotas_and_build_sim_symlink_block(self) -> None:
+        import yaml  # noqa: PLC0415
+
+        with tempfile.TemporaryDirectory(prefix="sb_quota_hard_") as td:
+            root = Path(td).resolve()
+            sim_file = root / "Vpicorv32_soc"
+            sim_file.write_bytes(b"\x7fELF")
+            out_root = root / "out"
+            out_root.mkdir()
+            sb_cfg = sb.SandboxConfig(mode="docker", image="riscv-eval-sandbox:test")
+
+            # 1) 宿主机 uid == 0 时绝不传 --user 0:0，保持容器镜像默认非特权 evaluser
+            if hasattr(os, "getuid"):
+                with mock.patch("os.getuid", return_value=0), mock.patch("os.getgid", return_value=0):
+                    cmd_root, _ = sb.build_docker_test_cmd(
+                        cfg=sb_cfg,
+                        repo_root=REPO_ROOT,
+                        run_script=REPO_ROOT / "flow" / "run_picorv32.sh",
+                        test_dir=REPO_ROOT / "bench" / "custom" / "m_edge",
+                        test_name="m_edge",
+                        scaled_cycles=100000,
+                        work_out_root=out_root,
+                        core_name="picorv32",
+                        core_env={},
+                        exec_env={"PICORV32_SIM": str(sim_file)},
+                    )
+                self.assertNotIn("--user", cmd_root)
+                self.assertNotIn("0:0", cmd_root)
+
+            # 2) /out 喷洒 >64 个 0 字节文件 -> 触发 SANDBOX_DISK 防 Inode 耗尽
+            stage_inode = root / "stage_inode"
+            run_inode = stage_inode / "m_edge" / "run"
+            run_inode.mkdir(parents=True)
+            for idx in range(70):
+                (run_inode / f"empty_{idx}.txt").write_bytes(b"")
+            vk_inode, vr_inode = sb._harvest_sandbox_outputs(stage_inode, out_root, "m_edge", max_bytes=16 * 1024 * 1024)
+            self.assertEqual(vk_inode, sb.VIOLATION_DISK)
+            self.assertIn("file count", vr_inode or "")
+
+            # 3) /out 嵌套目录深度超过 max_depth=4 -> 触发 SANDBOX_DISK
+            stage_depth = root / "stage_depth"
+            deep_dir = stage_depth / "m_edge" / "a" / "b" / "c" / "d" / "e"
+            deep_dir.mkdir(parents=True)
+            (deep_dir / "x.txt").write_text("x", encoding="utf-8")
+            vk_depth, vr_depth = sb._harvest_sandbox_outputs(stage_depth, out_root, "m_edge", max_bytes=16 * 1024 * 1024)
+            self.assertEqual(vk_depth, sb.VIOLATION_DISK)
+            self.assertIn("depth", vr_depth or "")
+
+            # 4) build_sim_in_sandbox 拦截容器向 /sim_out 写入符号链接二进制
+            if os.name == "posix":
+                fake_repo = root / "fake_repo"
+                (fake_repo / "cores" / "common").mkdir(parents=True)
+                (fake_repo / "cores" / "common" / "build_axi4_sim.sh").write_text("#!/usr/bin/env bash\n", encoding="utf-8")
+                (fake_repo / "cores" / "sym_core" / "adapter").mkdir(parents=True)
+                (fake_repo / "cores" / "sym_core" / "adapter" / "rtl_files.f").write_text(
+                    "adapter:sym_core_soc.sv\n", encoding="utf-8"
+                )
+                doc = yaml.safe_load((REPO_ROOT / "cores" / "picorv32" / "core.yaml").read_text(encoding="utf-8"))
+                doc["name"] = "sym_core"
+                doc["source"]["local_env"] = "SYM_CORE_DIR"
+                (fake_repo / "cores" / "sym_core" / "core.yaml").write_text(yaml.safe_dump(doc), encoding="utf-8")
+                rtl_dir = root / "rtl"
+                rtl_dir.mkdir()
+
+                def fake_symlink_sim(c, cname, docker_bin, timeout_s):
+                    sim_out_m = next(
+                        c[i + 1] for i in range(len(c) - 1) if c[i] == "-v" and c[i + 1].endswith(":/sim_out:rw")
+                    )
+                    stage_sim = Path(sim_out_m[: -len(":/sim_out:rw")]).resolve()
+                    os.symlink("/bin/sh", stage_sim / "Vsym_core_soc")
+                    return sb.SandboxExecResult(returncode=0, stdout="", stderr="")
+
+                with mock.patch("sandbox.verify_sandbox_ready", return_value=(True, "mock-docker")), \
+                     mock.patch("sandbox.resolve_effective_docker_bin", return_value="docker"), \
+                     mock.patch("sandbox.execute_docker_command", side_effect=fake_symlink_sim):
+                    ok_sym, sp_sym, msg_sym = sb.build_sim_in_sandbox(
+                        core_name="sym_core",
+                        cfg=sb_cfg,
+                        rtl_dir=rtl_dir,
+                        repo_root=fake_repo,
+                    )
+                self.assertFalse(ok_sym)
+                self.assertIsNone(sp_sym)
+                self.assertIn("SANDBOX_SYMLINK", msg_sym)
+                self.assertFalse((fake_repo / "build" / ".sandbox_sim" / "sym_core" / "Vsym_core_soc").exists())
 
 
 if __name__ == "__main__":

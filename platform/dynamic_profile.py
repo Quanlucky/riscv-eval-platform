@@ -722,10 +722,21 @@ def _collect_one_test(
             dump_path=dump_path,
             write_actual_sig=(not is_hidden),
         )
-        if st == runner.ST_PASS and cyc_val is not None and sim_out:
-            host_tel = runner.parse_host_timer_telemetry(sim_out)
+        if st == runner.ST_PASS and cyc_val is not None:
+            host_tel = runner.parse_host_timer_telemetry(sim_out) if sim_out else {
+                "executed_cycles": None,
+                "host_timer_reads": None,
+                "host_timer_span": None,
+                "host_timer_samples": None,
+            }
+            must_have_telemetry = core_cfg.run_script.name in ("run_axi4_core.sh", "run_picorv32.sh")
             t_err = runner.verify_host_timer_integrity(
-                cyc_val, host_tel, cycles_source=core_cfg.cycles_source, suite=suite
+                cyc_val,
+                host_tel,
+                cycles_source=core_cfg.cycles_source,
+                suite=suite,
+                require_host_telemetry=must_have_telemetry,
+                overhead_scale=max(1.0, core_cfg.cycle_scale * wait_scale),
             )
             if t_err:
                 st = runner.ST_FAIL_SIM

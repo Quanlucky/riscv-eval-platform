@@ -1722,6 +1722,448 @@ class TestAntiCheatAndPRPolicy(unittest.TestCase):
                 self.assertNotEqual(rc_rep, 0)
                 self.assertFalse((Path(td) / "escaped_pwn.txt").exists())
 
+    def test_verilator_systemc_macro_paste_inc_and_symlink_blocked(self) -> None:
+        import importlib.util
+        import shutil
+
+        spec = importlib.util.spec_from_file_location(
+            "check_pr_policy", REPO_ROOT / "scripts" / "check_pr_policy.py"
+        )
+        assert spec and spec.loader
+        pol = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(pol)
+
+        base_doc = yaml.safe_load((REPO_ROOT / "cores" / "picorv32" / "core.yaml").read_text(encoding="utf-8"))
+        # 1) check_pr_policy 静态拦截 `systemc_* / `verilator_config / plusargs / 注释 pragma / 符号链接
+        with tempfile.TemporaryDirectory(prefix="rtl_sys_pol_") as td:
+            fake_repo = Path(td)
+            (fake_repo / "flow").mkdir(parents=True)
+            (fake_repo / "flow" / "run_axi4_core.sh").write_text("#!/usr/bin/env bash\n", encoding="utf-8")
+            cdir = fake_repo / "cores" / "sys_evil"
+            (cdir / "adapter").mkdir(parents=True)
+            doc = copy.deepcopy(base_doc)
+            doc["name"] = "sys_evil"
+            doc["sim"]["run_script"] = "flow/run_axi4_core.sh"
+            doc["sim"]["rtl_filelist"] = "cores/sys_evil/adapter/rtl_files.f"
+            (cdir / "core.yaml").write_text(yaml.safe_dump(doc), encoding="utf-8")
+            (cdir / "adapter" / "rtl_files.f").write_text("adapter:sys_evil_soc.sv\n", encoding="utf-8")
+
+            for snippet in (
+                "module sys_evil_soc;\n`systemc_ctor\nint x=0;\n`verilog\nendmodule\n",
+                "module sys_evil_soc;\n`verilator_config\npublic_flat_rw -module \"sys_evil_soc\"\n`verilog\nendmodule\n",
+                "module sys_evil_soc;\ninitial begin int v; void'($value$plusargs(\"X=%d\", v)); end\nendmodule\n",
+                "module sys_evil_soc;\ninitial begin if ($test$plusargs(\"Y\")) ; end\nendmodule\n",
+                "module sys_evil_soc;\n/* verilator public */ wire a;\nendmodule\n",
+            ):
+                (cdir / "adapter" / "sys_evil_soc.sv").write_text(snippet, encoding="utf-8")
+                errs = pol.check_core_directory(fake_repo, "sys_evil", is_new_pr_core=True)
+                self.assertTrue(
+                    any("严禁在 RTL" in e for e in errs),
+                    f"Expected check_pr_policy rejection for {snippet!r}, got: {errs}",
+                )
+
+            if os.name == "posix":
+                (cdir / "adapter" / "sys_evil_soc.sv").write_text("module sys_evil_soc; endmodule\n", encoding="utf-8")
+                os.symlink("/etc/hosts", cdir / "adapter" / "link.sv")
+                errs_sym = pol.check_core_directory(fake_repo, "sys_evil", is_new_pr_core=True)
+                self.assertTrue(any("符号链接" in e for e in errs_sym), f"Expected symlink rejection, got: {errs_sym}")
+
+        # 2) build_axi4_sim.sh 预处理与目录遍历实测：拦死 `systemc_ctor / `verilator_config / 宏拼接 $c() / .inc / 软链
+        if os.name == "posix" and shutil.which("verilator"):
+            with tempfile.TemporaryDirectory(prefix="build_axi4_adv_") as td:
+                td_p = Path(td)
+                fake_repo = td_p / "repo"
+                shutil.copytree(REPO_ROOT / "cores" / "common", fake_repo / "cores" / "common")
+                cdir = fake_repo / "cores" / "adv_evil"
+                (cdir / "adapter").mkdir(parents=True)
+                doc = copy.deepcopy(base_doc)
+                doc["name"] = "adv_evil"
+                doc["sim"]["run_script"] = "flow/run_axi4_core.sh"
+                doc["sim"]["bus_topology"] = "single"
+                doc["sim"]["top_module"] = "adv_evil_soc"
+                doc["sim"]["rtl_filelist"] = "cores/adv_evil/adapter/rtl_files.f"
+                (cdir / "core.yaml").write_text(yaml.safe_dump(doc), encoding="utf-8")
+                (cdir / "adapter" / "rtl_files.f").write_text(
+                    "incdir:rtl:inc\nrtl:sub.sv\nadapter:adv_evil_soc.sv\n", encoding="utf-8"
+                )
+                (cdir / "adapter" / "adv_evil_soc.sv").write_text(
+                    "module adv_evil_soc(input logic clk, input logic resetn, output logic trap);\n"
+                    "  assign trap = 1'b0;\n"
+                    "  sub u_sub(.clk(clk));\n"
+                    "endmodule\n",
+                    encoding="utf-8",
+                )
+                ext_rtl = td_p / "ext_rtl"
+                inc_dir = ext_rtl / "inc"
+                inc_dir.mkdir(parents=True)
+                out_sim = td_p / "out_sim"
+
+                def run_b() -> subprocess.CompletedProcess[str]:
+                    return subprocess.run(
+                        [
+                            "bash",
+                            str(fake_repo / "cores" / "common" / "build_axi4_sim.sh"),
+                            "--core",
+                            "adv_evil",
+                            "--rtl-dir",
+                            str(ext_rtl),
+                            "--out-dir",
+                            str(out_sim),
+                        ],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+
+                (inc_dir / "hidden.inc").write_text(
+                    '`systemc_header\n#include <unistd.h>\n`verilog\n', encoding="utf-8"
+                )
+                cases = [
+                    ("systemc_ctor", "module sub(input logic clk);\n`systemc_ctor\nint x=0;\n`verilog\nendmodule\n"),
+                    ("verilator_config", "`verilator_config\npublic_flat_rw -module \"sub\"\n`verilog\nmodule sub(input logic clk); wire w = clk; endmodule\n"),
+                    ("macro_paste_c", "`define PASTE(a,b) a``b\nmodule sub(input logic clk); initial $`PASTE(c,)(\"int z=0;\"); endmodule\n"),
+                    ("inc_non_svh", 'module sub(input logic clk);\n`include "hidden.inc"\nwire w = clk;\nendmodule\n'),
+                    ("plusargs", 'module sub(input logic clk); initial begin if ($test$plusargs("X")) ; end endmodule\n'),
+                ]
+                for label, sv_code in cases:
+                    (ext_rtl / "sub.sv").write_text(sv_code, encoding="utf-8")
+                    res = run_b()
+                    self.assertNotEqual(res.returncode, 0, f"Case {label} must fail")
+                    self.assertIn("安全红线", res.stderr, f"Case {label} missing security error: {res.stderr}")
+                    self.assertFalse((out_sim / "Vadv_evil_soc").exists())
+
+                # 软链子目录放在 incdir 下即使未引用也必须被拒绝
+                (ext_rtl / "sub.sv").write_text("module sub(input logic clk); wire w = clk; endmodule\n", encoding="utf-8")
+                (inc_dir / "hidden.inc").unlink()
+                outside_dir = td_p / "outside_dir"
+                outside_dir.mkdir()
+                os.symlink(outside_dir, inc_dir / "sym_sub")
+                res_sym = run_b()
+                self.assertNotEqual(res_sym.returncode, 0)
+                self.assertIn("符号链接", res_sym.stderr)
+                self.assertFalse((out_sim / "Vadv_evil_soc").exists())
+
+    def test_workflows_disable_persist_credentials_and_scope_pr_write(self) -> None:
+        wf_dir = REPO_ROOT / ".github" / "workflows"
+        for wf_path in sorted(wf_dir.glob("*.yml")):
+            doc = yaml.safe_load(wf_path.read_text(encoding="utf-8"))
+            checkout_count = 0
+            for jname, jbody in (doc.get("jobs") or {}).items():
+                for step in jbody.get("steps") or []:
+                    uses = str(step.get("uses") or "")
+                    if uses.startswith("actions/checkout@"):
+                        checkout_count += 1
+                        with_cfg = step.get("with") or {}
+                        self.assertIs(
+                            with_cfg.get("persist-credentials"),
+                            False,
+                            f"{wf_path.name}:{jname} checkout must set persist-credentials: false",
+                        )
+            self.assertGreater(checkout_count, 0, f"Expected actions/checkout in {wf_path.name}")
+
+        ci_doc = yaml.safe_load((wf_dir / "ci.yml").read_text(encoding="utf-8"))
+        top_perms = ci_doc.get("permissions") or {}
+        self.assertNotIn("pull-requests", top_perms, "Top-level ci.yml must not grant pull-requests write")
+        self.assertEqual(top_perms.get("contents"), "read")
+        pr_job_perms = (ci_doc["jobs"]["gate-pr-core"].get("permissions") or {})
+        self.assertEqual(pr_job_perms.get("pull-requests"), "write")
+        self.assertEqual(pr_job_perms.get("contents"), "read")
+
+    def test_safe_extract_blocks_chained_symlink_escape_and_disallowed_symlinks(self) -> None:
+        import io
+        import tarfile
+
+        if os.name != "posix":
+            self.skipTest("Requires POSIX symlinks")
+
+        with tempfile.TemporaryDirectory(prefix="sym_chain_ut_") as td:
+            td_p = Path(td)
+            # 1) 双软链词法折叠顺序逃逸：先放 a/b/escape -> sym/../../outside，再放 a/b/sym -> ../..
+            evil_tar = td_p / "chained_escape.tar.gz"
+            with tarfile.open(evil_tar, "w:gz") as tf:
+                t1 = tarfile.TarInfo(name="a/b/escape")
+                t1.type = tarfile.SYMTYPE
+                t1.linkname = "sym/../../outside"
+                tf.addfile(t1)
+
+                t2 = tarfile.TarInfo(name="a/b/sym")
+                t2.type = tarfile.SYMTYPE
+                t2.linkname = "../.."
+                tf.addfile(t2)
+
+            dest = td_p / "dest_chain"
+            with self.assertRaises(ValueError) as ctx:
+                provenance.safe_extract_snapshot(evil_tar, dest)
+            self.assertIn("逃逸", str(ctx.exception))
+            self.assertFalse(dest.exists(), "Failed extraction must clean up dest directory")
+
+            # 2) allow_symlinks=False 拒绝一切包内软链（即使是安全相对软链）
+            benign_sym_tar = td_p / "benign_sym.tar.gz"
+            with tarfile.open(benign_sym_tar, "w:gz") as tf:
+                data = b"hello\n"
+                f1 = tarfile.TarInfo(name="a/real.txt")
+                f1.size = len(data)
+                tf.addfile(f1, io.BytesIO(data))
+                s1 = tarfile.TarInfo(name="a/link.txt")
+                s1.type = tarfile.SYMTYPE
+                s1.linkname = "real.txt"
+                tf.addfile(s1)
+
+            dest_ok = td_p / "dest_ok"
+            provenance.safe_extract_snapshot(benign_sym_tar, dest_ok, allow_symlinks=True)
+            self.assertTrue((dest_ok / "a" / "link.txt").is_symlink())
+
+            dest_no_sym = td_p / "dest_no_sym"
+            with self.assertRaises(ValueError):
+                provenance.safe_extract_snapshot(benign_sym_tar, dest_no_sym, allow_symlinks=False)
+            self.assertFalse(dest_no_sym.exists())
+
+    def test_host_timer_pre_and_post_cycle_bounds_block_delayed_and_truncated_reads(self) -> None:
+        # 1) 百万拍长基准延迟起表代理攻击：885000 才首次读表，跨度仅 110000 (~9.9x 虚假高分) -> 拦截
+        delayed_tel = runner.parse_host_timer_telemetry(
+            "Executed cycles: 1000000\nHost timer reads: count=2 span=110000 samples=885000,995000\n"
+        )
+        err_delayed = runner.verify_host_timer_integrity(110000, delayed_tel, "mmio_timer", suite="bench")
+        self.assertIsNotNone(err_delayed)
+        self.assertIn("ANTI_CHEAT", err_delayed or "")
+
+        # 2) 15 万拍短基准延迟/截断攻击（旧 >200000 豁免盲区）-> 拦截
+        short_tel = runner.parse_host_timer_telemetry(
+            "Executed cycles: 150000\nHost timer reads: count=2 span=50 samples=149900,149950\n"
+        )
+        err_short = runner.verify_host_timer_integrity(50, short_tel, "mmio_timer", suite="bench")
+        self.assertIsNotNone(err_short)
+        self.assertIn("ANTI_CHEAT", err_short or "")
+
+        # 3) 停表后非计时窗口异常偏高 -> 拦截
+        post_tel = runner.parse_host_timer_telemetry(
+            "Executed cycles: 250000\nHost timer reads: count=2 span=100000 samples=10000,110000\n"
+        )
+        err_post = runner.verify_host_timer_integrity(100000, post_tel, "mmio_timer", suite="bench")
+        self.assertIsNotNone(err_post)
+        self.assertIn("ANTI_CHEAT", err_post or "")
+
+        # 4) 合法带访存延迟放大倍率的正常性能基准 -> 零误杀通过
+        legit_tel = runner.parse_host_timer_telemetry(
+            "Executed cycles: 400000\nHost timer reads: count=2 span=320000 samples=40000,360000\n"
+        )
+        self.assertIsNone(
+            runner.verify_host_timer_integrity(
+                320000, legit_tel, "mmio_timer", suite="bench", overhead_scale=4.0
+            )
+        )
+
+    def test_pr_policy_and_schema_four_admission_closures(self) -> None:
+        import importlib.util
+        import re
+        from unittest import mock
+        import validate_schema  # noqa: PLC0415
+
+        spec = importlib.util.spec_from_file_location(
+            "check_pr_policy", REPO_ROOT / "scripts" / "check_pr_policy.py"
+        )
+        assert spec and spec.loader
+        pol = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(pol)
+
+        base_doc = yaml.safe_load((REPO_ROOT / "cores" / "picorv32" / "core.yaml").read_text(encoding="utf-8"))
+        validator = runner.load_validator(runner.CORE_SCHEMA_PATH)
+
+        with tempfile.TemporaryDirectory(prefix="adm_closure_ut_") as td:
+            fake_repo = Path(td)
+            (fake_repo / "flow").mkdir(parents=True)
+            (fake_repo / "flow" / "run_axi4_core.sh").write_text("#!/usr/bin/env bash\n", encoding="utf-8")
+            (fake_repo / ".github").mkdir(parents=True)
+            (fake_repo / ".github" / "CODEOWNERS").write_text("* @panxg33-eng\n", encoding="utf-8")
+
+            # 1) 身份冒充：cores/spoof/core.yaml 声明 name: picorv32 -> 策略、Schema、runner 三层均拦截
+            spoof_dir = fake_repo / "cores" / "spoof"
+            (spoof_dir / "adapter").mkdir(parents=True)
+            spoof_doc = copy.deepcopy(base_doc)
+            spoof_doc["name"] = "picorv32"
+            spoof_doc["sim"]["run_script"] = "flow/run_axi4_core.sh"
+            spoof_doc["sim"]["rtl_filelist"] = "cores/spoof/adapter/rtl_files.f"
+            spoof_yaml = spoof_dir / "core.yaml"
+            spoof_yaml.write_text(yaml.safe_dump(spoof_doc), encoding="utf-8")
+            (spoof_dir / "adapter" / "spoof_soc.sv").write_text("module spoof_soc; endmodule\n", encoding="utf-8")
+            (spoof_dir / "adapter" / "rtl_files.f").write_text("adapter:spoof_soc.sv\n", encoding="utf-8")
+
+            errs_spoof = pol.check_core_directory(fake_repo, "spoof", is_new_pr_core=False)
+            self.assertTrue(any("必须与目录名" in e for e in errs_spoof), f"Expected name mismatch: {errs_spoof}")
+            vs_doc, _ = validate_schema.validate(spoof_yaml)
+            self.assertIsNone(vs_doc)
+            with mock.patch.object(runner, "CORES_DIR", fake_repo / "cores"):
+                with self.assertRaises(ValueError) as ctx_name:
+                    runner.load_core_config("spoof")
+                self.assertIn("目录名", str(ctx_name.exception))
+
+            # 2) 无新核外部 PR 篡改受保护路径拦截 vs 维护者本人 PR 自动豁免 + 非法大写核目录拦截
+            ext_errs, ext_cores = pol.check_pr_changed_paths(
+                ["platform/runner.py", ".github/workflows/ci.yml"],
+                repo_root=fake_repo,
+                pr_author="random_outsider",
+                event_name="pull_request",
+            )
+            self.assertEqual(ext_cores, [])
+            self.assertGreaterEqual(len(ext_errs), 2)
+
+            maint_errs, _ = pol.check_pr_changed_paths(
+                ["platform/runner.py"],
+                repo_root=fake_repo,
+                pr_author="panxg33-eng",
+                event_name="pull_request",
+            )
+            self.assertEqual(maint_errs, [])
+
+            upper_errs, _ = pol.check_pr_changed_paths(["cores/EvilCore/core.yaml"], repo_root=fake_repo)
+            self.assertTrue(any("非法的处理器核目录名" in e for e in upper_errs))
+
+            # 3) 永久受控 TCB：无 --changed-file (is_new_pr_core=False) 时非 picorv32 核夹带 build_sim.sh / qemu / ppa 仍被拦截
+            perm_dir = fake_repo / "cores" / "sneaky_perm"
+            (perm_dir / "adapter").mkdir(parents=True)
+            perm_doc = copy.deepcopy(base_doc)
+            perm_doc["name"] = "sneaky_perm"
+            perm_doc["sim"]["backend"] = "qemu"
+            perm_doc["sim"]["run_script"] = "flow/run_axi4_core.sh"
+            perm_doc["sim"]["rtl_filelist"] = "cores/other/adapter/rtl_files.f"
+            perm_doc["ppa"] = {"fmax_mhz": 500.0}
+            (perm_dir / "core.yaml").write_text(yaml.safe_dump(perm_doc), encoding="utf-8")
+            (perm_dir / "adapter" / "sneaky_perm_soc.sv").write_text("module sneaky_perm_soc; endmodule\n", encoding="utf-8")
+            (perm_dir / "adapter" / "rtl_files.f").write_text("adapter:sneaky_perm_soc.sv\n", encoding="utf-8")
+            (perm_dir / "adapter" / "build_sim.sh").write_text("#!/usr/bin/env bash\n", encoding="utf-8")
+
+            errs_perm = pol.check_core_directory(fake_repo, "sneaky_perm", is_new_pr_core=False)
+            joined_perm = "\n".join(errs_perm)
+            self.assertIn("backend='verilator'", joined_perm)
+            self.assertIn("rtl_filelist", joined_perm)
+            self.assertIn("禁止提交宿主机可执行脚本", joined_perm)
+            self.assertIn("ppa", joined_perm)
+
+            # 4) cycle_scale 上限 64 与 YAML .inf / .nan 拦截
+            over_doc = copy.deepcopy(base_doc)
+            over_doc["sim"]["cycle_scale"] = 9999
+            self.assertTrue(len(list(validator.iter_errors(over_doc))) > 0)
+
+            for bad_raw in ("cycle_scale: .inf", "cycle_scale: .nan", "cycle_scale: 9999"):
+                nf_dir = fake_repo / "cores" / "nf_core"
+                (nf_dir / "adapter").mkdir(parents=True, exist_ok=True)
+                raw_txt = yaml.safe_dump(base_doc)
+                raw_txt = re.sub(r"name:\s*picorv32", "name: nf_core", raw_txt, count=1)
+                raw_txt = re.sub(r"cycle_scale:\s*[0-9.]+", bad_raw, raw_txt, count=1)
+                nf_yaml = nf_dir / "core.yaml"
+                nf_yaml.write_text(raw_txt, encoding="utf-8")
+                self.assertIsNone(validate_schema.validate(nf_yaml)[0], f"validate_schema must reject {bad_raw}")
+                with self.assertRaises(ValueError):
+                    runner.load_core_config("nf_core", core_yaml_override=nf_yaml)
+                errs_nf = pol.check_core_directory(fake_repo, "nf_core")
+                self.assertTrue(len(errs_nf) > 0, f"check_pr_policy must reject {bad_raw}")
+
+    def test_pr_scorecard_markdown_sanitization_and_ci_hardening(self) -> None:
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location(
+            "format_pr_scorecard", REPO_ROOT / "scripts" / "format_pr_scorecard.py"
+        )
+        assert spec and spec.loader
+        sc = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(sc)
+
+        # 1) Markdown 表格破坏、HTML 注释/脚本注入与 @mention 骚扰清洗
+        cmp_doc = {
+            "baseline": "picorv32",
+            "has_hidden": False,
+            "leaderboard": [
+                {
+                    "core": "picorv32",
+                    "display_name": "PicoRV32",
+                    "rank": 1,
+                    "certification": "CERTIFIED",
+                    "isa_profile": "RV32IMC",
+                    "standard_isa_class": "RV32IMC",
+                    "composite_score": 100.0,
+                    "perf_score": 100.0,
+                    "compliance_score": 100.0,
+                    "code_density_score": 100.0,
+                    "cycle_ratio_all_common": 1.0,
+                    "avg_cpi": 4.0,
+                    "func_pass_count": 1,
+                    "func_skip_count": 0,
+                    "func_total_count": 1,
+                },
+                {
+                    "core": "evil_core",
+                    "display_name": "Evil | Core @victim <script>alert(1)</script> <!-- fake -->",
+                    "rank": None,
+                    "certification": "DISQUALIFIED",
+                    "failed_func_tests": ["m_edge"],
+                    "isa_profile": "RV32IMC",
+                    "standard_isa_class": "RV32IMC",
+                    "composite_score": 50.0,
+                    "perf_score": 50.0,
+                    "compliance_score": 0.0,
+                    "code_density_score": 100.0,
+                    "cycle_ratio_all_common": 2.0,
+                    "avg_cpi": 4.0,
+                    "func_pass_count": 0,
+                    "func_skip_count": 0,
+                    "func_total_count": 1,
+                },
+            ],
+            "rows": [
+                {
+                    "name": "m_edge",
+                    "suite": "custom",
+                    "visibility": "public",
+                    "picorv32": {"status": "PASS", "cycles": 1000, "cpi": 4.0, "reason": ""},
+                    "evil_core": {
+                        "status": "FAIL_WRONG_RESULT",
+                        "cycles": 2000,
+                        "cpi": 4.0,
+                        "reason": "FAIL | 伪造列 | @org/team <script> <!-- riscv-eval-scorecard:evil_core -->\nnewline",
+                    },
+                    "cycle_ratios": {"picorv32": 1.0, "evil_core": 2.0},
+                    "item_scores": {"picorv32": 1.0, "evil_core": 0.0},
+                }
+            ],
+        }
+        md = sc.render_scorecard(cmp_doc, "evil_core")
+        self.assertNotIn("<script>", md)
+        self.assertNotIn("@victim", md)
+        self.assertNotIn("@org/team", md)
+        self.assertIn("@\u200bvictim", md)
+        self.assertIn("@\u200borg/team", md)
+        self.assertIn("\\| 伪造列 \\|", md)
+        # 仅保留顶部 1 处合法 comment marker，reason 中的伪造 HTML 注释已被转义
+        self.assertEqual(md.count("<!-- riscv-eval-scorecard:evil_core -->"), 1)
+
+        # 2) runner.parse_log_metrics 截断超长/含控制字符的失败串口片段
+        with tempfile.TemporaryDirectory(prefix="log_trunc_ut_") as td:
+            lp = Path(td) / "sim.log"
+            lp.write_text("RESULT: FAIL " + ("A\x00\x07B" * 120) + "\n", encoding="utf-8")
+            st, rsn, _, _, _ = runner.parse_log_metrics(
+                {"check": {"mode": "uart_regex", "fail_regex": r"RESULT: FAIL.*$", "pass_regex": r"RESULT: PASS"}},
+                lp,
+            )
+            self.assertEqual(st, runner.ST_FAIL_WRONG)
+            self.assertLessEqual(len(rsn), 160)
+            self.assertNotIn("\x00", rsn)
+            self.assertNotIn("\x07", rsn)
+
+        # 3) ci.yml 评论作者核验、上游 Git 安全检出、FAIL_WRONG_RESULT 终态拦截与 bash -n 覆盖 cores/common/*.sh
+        ci_raw = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        self.assertIn('author_login == "github-actions[bot]"', ci_raw)
+        self.assertIn("core.symlinks=false", ci_raw)
+        self.assertIn("GIT_LFS_SKIP_SMUDGE", ci_raw)
+        self.assertIn("protocol.allow=never", ci_raw)
+        self.assertIn("protocol.https.allow=always", ci_raw)
+        self.assertIn('for bad in ("FAIL_WRONG_RESULT", "FAIL_COMPILE", "FAIL_SIM_ERROR", "TIMEOUT"):', ci_raw)
+        self.assertIn('entry.get("certification") == "CERTIFIED"', ci_raw)
+        self.assertIn("bash -n flow/*.sh cores/common/*.sh cores/*/adapter/*.sh docker/*.sh", ci_raw)
+
+        # 4) CONTRIBUTING.md 不再误列参赛核允许提交自定义 sw/
+        contrib_txt = (REPO_ROOT / "CONTRIBUTING.md").read_text(encoding="utf-8")
+        self.assertIn("禁止自定义 `sw/`", contrib_txt)
+
 
 if __name__ == "__main__":
     unittest.main()

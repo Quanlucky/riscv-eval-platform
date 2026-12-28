@@ -12,6 +12,7 @@
 """
 import argparse
 import json
+import math
 import re
 import sys
 from pathlib import Path
@@ -147,6 +148,22 @@ def _check_suite_semantics(
     return errors, count
 
 
+def _find_non_finite_floats(obj: object, prefix: str = "") -> list[str]:
+    bad: list[str] = []
+    if isinstance(obj, float):
+        if not math.isfinite(obj):
+            bad.append(f"{prefix or '<root>'}: 禁止非有限浮点数 ({obj!r})")
+    elif isinstance(obj, dict):
+        for k, v in obj.items():
+            sub = f"{prefix}/{k}" if prefix else str(k)
+            bad.extend(_find_non_finite_floats(v, sub))
+    elif isinstance(obj, list):
+        for idx, v in enumerate(obj):
+            sub = f"{prefix}[{idx}]"
+            bad.extend(_find_non_finite_floats(v, sub))
+    return bad
+
+
 def validate(
     yaml_path: Path,
     schema_mode: str = "auto",
@@ -157,6 +174,12 @@ def validate(
     schema_path = schema_map[kind]
     schema = json.loads(schema_path.read_text(encoding="utf-8"))
     doc = yaml.safe_load(yaml_path.read_text(encoding="utf-8"))
+    nf_errs = _find_non_finite_floats(doc)
+    if nf_errs:
+        print(f"[FAIL] {yaml_path}  (schema={kind}, non-finite number check)")
+        for ne in nf_errs:
+            print(f"   - {ne}")
+        return None, kind
     errs = sorted(Draft202012Validator(schema).iter_errors(doc), key=lambda e: list(e.path))
     if errs:
         print(f"[FAIL] {yaml_path}  (schema={kind})")
@@ -173,6 +196,15 @@ def validate(
         cnt_str = f", selected={selected_cnt}" if selected_cnt is not None else ""
         print(f"[ OK ] {yaml_path}  (suite={doc['name']}, category={doc['category']}{cnt_str})")
     elif kind == "core":
+        yp_res = yaml_path.resolve()
+        if yp_res.name == "core.yaml" and yp_res.parent.parent.name == "cores":
+            expected_core_name = yp_res.parent.name
+            if doc.get("name") != expected_core_name:
+                print(f"[FAIL] {yaml_path}  (schema={kind}, directory consistency)")
+                print(
+                    f"   - name: '{doc.get('name')}' 与所属核目录名 '{expected_core_name}' 不一致"
+                )
+                return None, kind
         exts = ",".join(doc["isa"]["extensions"])
         print(f"[ OK ] {yaml_path}  (core={doc['name']}, isa={exts}, backend={doc['sim']['backend']})")
     else:

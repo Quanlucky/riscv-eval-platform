@@ -442,7 +442,7 @@ class UnifiedMemoryBus {
       return true;
     }
     if (addr == kSimCtrlOut) {
-      if (is_write) {
+      if (is_write && (wstrb & 0x1u) != 0) {
         const char ch = static_cast<char>(wdata & 0xFFu);
         uart_log_.put(ch);
         if (ch == '\n') {
@@ -452,7 +452,7 @@ class UnifiedMemoryBus {
       return true;
     }
     if (addr == kSimCtrlHalt) {
-      if (is_write && (wdata & 0x1u) != 0) {
+      if (is_write && (wstrb & 0x1u) != 0 && (wdata & 0x1u) != 0) {
         halted_ = true;
       }
       return true;

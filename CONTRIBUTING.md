@@ -43,7 +43,7 @@
 
 | 贡献场景 | 允许修改目录 | 准入校验要求 |
 | :--- | :--- | :--- |
-| **接入参评处理器核** | `cores/<core_name>/`（纯声明式 `core.yaml`、`adapter/<core>_soc.sv`、`adapter/rtl_files.f`、`sw/`；禁止自定义 `.sh`/`.cpp` 宿主机脚本）<br>`THIRD_PARTY_NOTICES.md` | 通过 `check_sensitive_files.py`、`check_pr_policy.py`、`validate_schema.py`、`isa_probe.py`、公开 28 项 L1 功能全集及随机总线反压冒烟。详见 [`docs/core-onboarding.md`](docs/core-onboarding.md) |
+| **接入参评处理器核** | `cores/<core_name>/`（纯声明式 `core.yaml`、`adapter/<core>_soc.sv`、`adapter/rtl_files.f`；禁止自定义 `sw/` 与 `.sh`/`.cpp` 宿主机脚本）<br>`THIRD_PARTY_NOTICES.md` | 通过 `check_sensitive_files.py`、`check_pr_policy.py`、`validate_schema.py`、`isa_probe.py`、公开 28 项 L1 功能全集及随机总线反压冒烟。详见 [`docs/core-onboarding.md`](docs/core-onboarding.md) |
 | **新增公开功能测试**（维护者审核） | `bench/<category>/<test_name>/` | 源码 + 合法 `test.yaml` + 通过变异检验与基线核实测。详见 [`docs/howto-custom-tests.md`](docs/howto-custom-tests.md) |
 | **更新脱敏 EDA 模板**（维护者审核） | `flow/eda_template/` | 仅限纯环境变量占位符模板（如 `$PDK_ROOT`），零真实工艺路径或数值 |
 | **平台核心维护**（仅平台维护者） | `platform/`、`cores/common/`、`scripts/`、`tests/`、`.github/` | 全部 Python + C++17 单元测试与两阶段自检全绿 |
