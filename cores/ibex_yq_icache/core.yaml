@@ -1,0 +1,59 @@
+schema_version: 1
+name: ibex_yq_icache
+display_name: "lowRISC Ibex-YQ-ICache (RV32IMC, 4KB I$, AXI4-Lite)"
+role: standard
+description: "基于 lowRISC/ibex 官方 RTL (743aa1ac) 启用 4KB 2-way 64-bit 行 I-Cache 的 2 级有序流水线处理器（RV32MFast + C 扩展 + M/U 特权 CSR + 双口 AXI4 单拍桥接；仅在 ibex_cs_registers.sv 中将 ICache=1 时 cpuctrlsts.icache_enable 复位默认置 1 以适配平台统一零 CSR 裸机启动代码，适配层提供无 $readmemh 的纯可综合 prim_ram_1p 原语）。"
+microarch:
+  bus_protocol: axi4_lite
+  architecture: "2-stage in-order pipeline (RV32MFast, 4KB 2-way I-Cache, dual AXI4-Lite)"
+  language: SystemVerilog
+  params:
+    RV32M: "RV32MFast"
+    RegFile: "RegFileFF"
+    ICache: true
+    ICacheECC: false
+    ICacheWays: 2
+    ICacheLineBytes: 8
+    BranchTargetALU: false
+    WritebackStage: false
+    BranchPredictor: false
+    busProtocol: "dual_axi4_lite"
+  cache:
+    has_cache: true
+    icache_kb: 4
+    dcache_kb: 0
+    policy: none
+    label: "4KB 2-way I$"
+source:
+  upstream: "https://github.com/Quanlucky/ibex"
+  commit: "48ba62e2ab1a4a3d0e41b565d6110d36bbebec6b"
+  license: Apache-2.0
+  local_env: IBEX_YQ_ICACHE_DIR
+  default_local_dir: "../_ibex_yq_icache_local"
+isa:
+  xlen: 32
+  default_march: rv32imc_zicsr
+  mabi: ilp32
+  extensions: [I, M, C, Zicsr, Zifencei, Zicntr]
+  priv_modes: [M, U]
+memory_map:
+  ram_base: 0x00100000
+  ram_size: 0x00100000
+  entry: 0x00100080
+  uart_out: 0xF0020000
+  halt_addr: 0xF0020008
+  timer_base: 0xF0030000
+sim:
+  backend: verilator
+  run_script: flow/run_axi4_core.sh
+  bus_topology: dual
+  top_module: ibex_yq_icache_soc
+  rtl_filelist: cores/ibex_yq_icache/adapter/rtl_files.f
+  log_file: ibex_yq_icache_sim.log
+  timeout_regex: 'Simulation timeout of \d+ cycles reached'
+  cycle_scale: 1
+metrics_support:
+  cycles_source: mmio_timer
+  instret_source: minstret
+provenance:
+  submission_mode: open_upstream_pinned
