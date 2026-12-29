@@ -28,12 +28,14 @@ from pathlib import Path
 from typing import Any
 
 HIDDEN_ALIAS_RE = re.compile(r"^hidden_(?:perf|func)_(?:\d{2,}|[0-9a-f]{8})$")
-PERF_TRACK_ORDER = ("compute", "control", "memory", "composite")
+SCORING_PERF_TRACKS = ("compute", "control", "memory")
+PERF_TRACK_ORDER = ("compute", "control", "memory", "e2e_ref", "composite")
 PERF_TRACK_LABELS_ZH = {
     "compute": "计算赛道 (`compute`)",
     "control": "控制流赛道 (`control`)",
     "memory": "访存赛道 (`memory`)",
-    "composite": "综合赛道 (`composite`)",
+    "e2e_ref": "端到端参考组 (`e2e_ref` · 不计权)",
+    "composite": "综合赛道 (`composite` · 历史兼容)",
 }
 
 
@@ -232,60 +234,93 @@ def render_scorecard(
     perf_total_cnt = int(target_lb.get("perf_total_count") or len(perf_rows))
     perf_basis = target_lb.get("perf_basis") or ("perf_bench" if perf_total_cnt > 0 else "all_common_fallback")
     is_perf_fallback = (perf_total_cnt == 0) or (perf_basis != "perf_bench")
+    mem_delay_cycles = int(cmp_doc.get("memory_delay_cycles") or (cmp_doc.get("fairness_contract") or {}).get("memory_delay_cycles") or 0)
     marker_line = comment_marker.strip() or f"<!-- riscv-eval-scorecard:{target_core} -->"
     safe_target_disp = _sanitize_md_inline(target_lb.get("display_name", target_core), max_len=100)
     safe_base_disp = _sanitize_md_inline(base_lb.get("display_name", baseline) if base_lb else baseline, max_len=100)
     if is_perf_fallback:
         heading = f"## 📋 PR 初审评测成绩单：`{target_core}` ({safe_target_disp})"
-        composite_label = "**综合参考分 (`Composite`, 功能集回退)**"
+        composite_label = "**性能参考分 (`Overall`, 功能集回退)**"
         composite_note = "基于公开功能集周期比回退估算（未含私有性能基准，非正式总榜分）"
         perf_note = f"未挂载性能基准组（`0` 项），暂按公开功能集公共周期比回退参考（本核 {perf_ratio_s}）"
-        density_note = "未挂载性能基准组，暂按基线 `100.0` 默认占位（非正式密度分）"
+        density_note = "独立诊断列（未挂载性能基准组，暂按基线 `100.0` 占位，不参与排名）"
         stage_notice = [
             "",
-            "> ℹ️ **评测阶段说明**：本次运行未挂载私有性能基准集（性能组 `0` 项，例如外部 Fork PR 阶段出于防作弊隔离不注入私有 Secrets）。下表综合分与速度分仅为基于公开 L1 功能测试周期比的**初审回退参考分**，不代表正式性能总榜成绩；PR 经审核并入 `main` 后，平台将自动挂载私有性能基准集运行完整正式打榜并回帖正式成绩单。",
+            "> ℹ️ **评测阶段说明**：本次运行未挂载私有性能基准集（性能组 `0` 项，例如外部 Fork PR 阶段出于防作弊隔离不注入私有 Secrets）。下表性能分为基于公开 L1 功能测试周期比的**初审回退参考分**，不代表正式性能总榜成绩；PR 经审核并入 `main` 后，平台将自动挂载私有性能基准集运行完整正式打榜并回帖正式成绩单。",
         ]
     else:
         heading = f"## 🏆 自动打榜评测成绩单：`{target_core}` ({safe_target_disp})"
-        composite_label = "**综合总分 (`Composite`)**"
-        composite_note = "`65% 同频速度 + 25% 功能合规 + 10% 代码密度`（超 `100` 即优于基线）"
-        perf_note = f"严格基于 `{perf_total_cnt}` 项性能组几何平均周期比（本核 {perf_ratio_s}，越低越快）"
-        density_note = "性能组 `.text` 字节数几何平均反比（基于原始体积聚合，不暴露单题代码指纹）"
+        composite_label = "**性能总分 (`Overall Perf`, 两级几何平均)**"
+        mem_hint = f"；访存赛道含 `lat=0` + `lat={mem_delay_cycles}` 双延迟几何合成" if mem_delay_cycles > 0 else ""
+        composite_note = f"三赛道等权两级加权几何平均 `(S_compute · S_control · S_memory)^(1/3)`（严格基线无关，超 `100` 优于基线{mem_hint}）"
+        perf_note = f"基于 `{perf_total_cnt}` 项性能基准按正交三赛道两级聚合（综合等效周期比 {perf_ratio_s}，越低越快）"
+        density_note = "独立诊断列（性能组 `.text` 体积反比，彻底剥离主榜排名，防启动代码翻盘）"
         stage_notice = []
+
+    pareto_flag = target_lb.get("pareto_optimal")
+    arch_tag = target_lb.get("arch_profile_tag")
+    target_badges = target_lb.get("track_badges") or []
+    badge_bits = [f"{b.get('icon', '')} {b.get('label', '')}".strip() for b in target_badges]
+    if pareto_flag:
+        badge_bits.insert(0, "⭐ 帕累托最优前沿")
+    if arch_tag:
+        badge_bits.append(str(arch_tag))
+    profile_line = f"- **微架构画像与单项荣誉**：{' · '.join(badge_bits)}" if badge_bits else ""
+
+    min_tk = target_lb.get("min_track_name")
+    min_sc = target_lb.get("min_track_score")
+    bal_r = target_lb.get("balance_ratio")
+    min_track_row = []
+    if min_sc is not None and min_tk:
+        bal_s = f"（均衡度 `min/max = {bal_r:.3f}`）" if bal_r is not None else ""
+        min_track_row = [
+            f"| **短板赛道 (`Min-Track`)** | **{min_sc:.1f}** (`{min_tk}`) | 均衡度越接近 `1.000` 越均衡 | 透明呈现最弱能力维度{bal_s} |"
+        ]
+
+    e2e_score = (target_lb.get("perf_track_scores") or {}).get("e2e_ref")
+    e2e_row = []
+    if e2e_score is not None:
+        e2e_row = [
+            f"| **端到端参考组 (`e2e_ref`)** | {_fmt_score_vs_100(e2e_score)} | 基线 `{baseline}` = **`100.0`**（不计权） | 4 项端到端混合负载聚合参考，不参与主榜加权，用于交叉校验三赛道排名 |"
+        ]
+
+    overall_val = target_lb.get("overall_perf_score") if target_lb.get("overall_perf_score") is not None else target_lb.get("composite_score")
 
     lines: list[str] = [
         marker_line,
         heading,
         "",
         f"- **对比基线核**：`{baseline}`（{safe_base_disp}，基线标杆 = `100.0 分` / `1.00x`）",
-        f"- **标准榜归属分榜**：`{std_cls}` 标准榜（统一 `-O2` 编译 · 统一 MMIO `TIMER_MTIME` 计时）",
+        f"- **标准榜归属分榜**：`{std_cls}` 标准榜（统一 `-O2` 编译 · 统一 MMIO `TIMER_MTIME` 计时 · 两级层次化几何平均）",
         f"- **硬件 ISA 探针**：{probe_str}",
         *([prov_header_line] if prov_header_line else []),
         f"- **合规认证与上榜状态**：{cert_badge}",
+        *([profile_line] if profile_line else []),
         *stage_notice,
         "",
-        "### 一、总分总览（明确满分与基线标杆）",
+        "### 一、总分与多目标画像总览",
         "",
         "| 评测维度 | 本次得分 | 满分 / 参考标杆 | 评分规则与结果解读 |",
         "| :--- | :---: | :---: | :--- |",
-        f"| {composite_label} | {_fmt_score_vs_100(target_lb.get('composite_score'))} | 基线 `{baseline}` = **`100.0`** | {composite_note} |",
-        f"| **同频速度分 (`Perf`)** | {_fmt_score_vs_100(target_lb.get('perf_score'))} | 基线 `{baseline}` = **`100.0`**（无上限） | {perf_note} |",
-        f"| **功能合规分 (`Comp`)** | {_fmt_score_vs_100(target_lb.get('compliance_score'), is_capped_100=True)} | **满分 `100.0 / 100`** | L1 兼容功能测试 `{func_pass_cnt} / {func_compat_den}` 通过（每项满分 `1/1`，必须 100% 通过方可正式上榜） |",
-        f"| **代码密度分 (`Density`)** | {_fmt_score_vs_100(target_lb.get('code_density_score'))} | 基线 `{baseline}` = **`100.0`**（越高越紧凑） | {density_note} |",
-        f"| {cm_row_lbl} | {_fmt_cm(target_lb)} | 基线 `{baseline}` = {_fmt_cm(base_lb)} `CoreMark/MHz` | MMIO 计时周期级仿真估算值（非 EEMBC ≥10s 官方申报成绩） |",
+        f"| {composite_label} | {_fmt_score_vs_100(overall_val)} | 基线 `{baseline}` = **`100.0`**（无上限） | {composite_note} |",
+        *min_track_row,
+        f"| **L1 功能合规门禁 (`Gate`)** | {_fmt_score_vs_100(target_lb.get('compliance_score'), is_capped_100=True)} | **0/1 硬门禁（不计总分权重）** | L1 兼容功能测试 `{func_pass_cnt} / {func_compat_den}` 通过（100% 通过方可 `CERTIFIED` 正式上榜并参与帕累托前沿） |",
+        f"| **代码密度 (`Density`, 独立)** | {_fmt_score_vs_100(target_lb.get('code_density_score'))} | 基线 `{baseline}` = **`100.0`**（不计权） | {density_note} |",
+        *e2e_row,
+        f"| {cm_row_lbl} | {_fmt_cm(target_lb)} | 基线 `{baseline}` = {_fmt_cm(base_lb)} `CoreMark/MHz` | MMIO 计时周期级仿真估算值（单列参考，不参与加权，非 EEMBC ≥10s 官方申报成绩） |",
         *(
             [
-                f"| **公开集得分 (`Public`)** | {_fmt_score_vs_100(target_lb.get('public_score'))} | 通过 `{target_lb.get('public_pass_count', 0)} / {target_lb.get('public_total_count', 0)}` | 主仓公开测试集独立汇总得分 |",
-                f"| **🔒 隐藏集得分 (`Hidden`)** | {_fmt_score_vs_100(target_lb.get('hidden_score'))} | 通过 `{target_lb.get('hidden_pass_count', 0)} / {target_lb.get('hidden_total_count', 0)}` | 外部私有隐藏集独立得分（防作弊脱敏：隐藏失败不展示输入与期望值） |",
+                f"| **公开门禁集 (`Public`)** | {_fmt_score_vs_100(target_lb.get('public_score'), is_capped_100=True)} | 通过 `{target_lb.get('public_pass_count', 0)} / {target_lb.get('public_total_count', 0)}` | 主仓公开 L1 功能门禁通过率 |",
+                f"| **🔒 隐藏性能集 (`Hidden`)** | {_fmt_score_vs_100(target_lb.get('hidden_score'))} | 通过 `{target_lb.get('hidden_pass_count', 0)} / {target_lb.get('hidden_total_count', 0)}` | 外部私有隐藏性能集两级几何总分（防作弊脱敏：不输出隐藏单题明细） |",
             ]
             if has_hidden
             else []
         ),
         "",
-        "### 二、双轨排行榜对照",
+        "### 二、多目标公平排行榜对照",
         "",
-        f"| 排名 | 处理器核 | ISA Profile | 综合分 (标杆100) |{' 公开分 | 🔒 隐藏分 |' if has_hidden else ''} 速度分 (标杆100) | 周期比 | 均值 CPI | 合规分 (满分100) | 代码密度 (标杆100) | 状态 |",
-        f"| :---: | :--- | :---: | ---: |{' ---: | ---: |' if has_hidden else ''} ---: | ---: | ---: | ---: | ---: | :--- |",
+        f"| 排名 | 处理器核 | ISA Profile | 性能总分 (两级几何) |{' 公开门禁 | 🔒 隐藏总分 |' if has_hidden else ''} Min-Track / 均衡 | 周期比 | 均值 CPI | L1 门禁 (独立) | 代码密度 (独立) | 状态 |",
+        f"| :---: | :--- | :---: | ---: |{' ---: | ---: |' if has_hidden else ''} :---: | ---: | ---: | ---: | ---: | :--- |",
     ]
 
     for e in leaderboard:
@@ -296,6 +331,15 @@ def render_scorecard(
             "⚠️ 仅参考" if e.get("certification") == "DISQUALIFIED" else "ℹ️ 未含功能组"
         )
         mark = " 👈" if e["core"] == target_core else ""
+        pareto_m = " ⭐" if e.get("pareto_optimal") else ""
+        b_icons = "".join(b.get("icon", "") for b in (e.get("track_badges") or []))
+        b_tail = f" {b_icons}" if b_icons else ""
+        e_ov = e.get("overall_perf_score") if e.get("overall_perf_score") is not None else e.get("composite_score", 0.0)
+        e_min = (
+            f"{e['min_track_score']:.1f} (`{e['min_track_name']}` · {e['balance_ratio']:.2f})"
+            if (e.get("min_track_score") is not None and e.get("min_track_name") and e.get("balance_ratio") is not None)
+            else "-"
+        )
         vis_cols = ""
         if has_hidden:
             p_sc = f"{e['public_score']:.1f}" if e.get("public_score") is not None else "-"
@@ -305,14 +349,15 @@ def render_scorecard(
                 f" {h_sc} (`{e.get('hidden_pass_count', 0)}/{e.get('hidden_total_count', 0)}`) |"
             )
         lines.append(
-            f"| {rk} | `{e['core']}`{mark} | `{e['isa_profile']}` | **{e['composite_score']:.1f}** |{vis_cols} "
-            f"{e['perf_score']:.1f} | {rt} | {cpi} | {e['compliance_score']:.1f}/100 | "
+            f"| {rk} | `{e['core']}`{pareto_m}{b_tail}{mark} | `{e['isa_profile']}` | **{e_ov:.1f}** |{vis_cols} "
+            f"{e_min} | {rt} | {cpi} | {e['compliance_score']:.1f}/100 | "
             f"{e['code_density_score']:.1f} | {st} |"
         )
 
-    # --- 三、性能组得分（对外严格按四赛道聚合展示，严禁输出隐藏单题明细与单题周期指纹） ---
+    # --- 三、性能组得分（对外严格按正交三赛道 + 端到端参考组聚合展示，严禁输出隐藏单题明细与单题周期指纹） ---
     track_details = target_lb.get("perf_track_details") if isinstance(target_lb.get("perf_track_details"), dict) else {}
     track_scores = target_lb.get("perf_track_scores") if isinstance(target_lb.get("perf_track_scores"), dict) else {}
+    track_ranks = target_lb.get("track_ranks") if isinstance(target_lb.get("track_ranks"), dict) else {}
     active_tracks = [
         tk for tk in PERF_TRACK_ORDER
         if (isinstance(track_details.get(tk), dict) and (track_details[tk].get("total") or 0) > 0)
@@ -323,12 +368,12 @@ def render_scorecard(
     if active_tracks:
         lines.extend([
             "",
-            f"### 三、四赛道性能聚合得分（共 {perf_total_cnt} 项 · 赛道标杆 `{baseline} = 100.0`，无上限）",
+            f"### 三、正交三赛道与端到端参考组聚合得分（共 {perf_total_cnt} 项 · 赛道标杆 `{baseline} = 100.0`，无上限）",
             "",
-            f"> **防作弊与计分说明**：隐藏性能基准按硬件能力维度划分为 **计算 / 控制流 / 访存 / 综合** 四个赛道，对外仅输出赛道聚合得分与通过统计，**不暴露单题名、单题周期与代码指纹**。`赛道得分 = 100 / 赛道几何平均周期比`（**`> 100`** 表示超越基线 `{baseline}`）。",
+            f"> **公平计分与防作弊说明**：主榜总分仅对 **计算 / 控制流 / 访存** 正交三赛道执行两级等权加权几何平均（消除题数倾斜并严格满足基线无关性）；`e2e_ref` 为不计权端到端参考组。对外仅输出赛道聚合得分与通过统计，**不暴露单题名、单题周期与代码指纹**。",
             "",
-            "| 性能赛道 | 通过 / 总数 | 相对基线周期比 | 赛道得分 / 标杆(100) | 评级 |",
-            "| :--- | :---: | ---: | ---: | :--- |",
+            "| 性能赛道 | 计权角色 | 赛道排名 | 通过 / 总数 | 相对基线周期比 | 赛道得分 / 标杆(100) | 评级 |",
+            "| :--- | :---: | :---: | :---: | ---: | ---: | :--- |",
         ])
         scored_tracks: list[tuple[float, str]] = []
         for tk in active_tracks:
@@ -338,6 +383,9 @@ def render_scorecard(
             t_pass = td.get("pass")
             t_tot = td.get("total")
             t_fail = td.get("fail") or 0
+            role_cell = "主榜计权 (`1/3`)" if tk in SCORING_PERF_TRACKS else "独立参考 (不计权)"
+            rk_t = track_ranks.get(tk)
+            rk_cell = ("👑 **#1**" if rk_t == 1 else f"#{rk_t}") if rk_t is not None else "-"
             cnt_cell = f"`{t_pass} / {t_tot}`" if (t_pass is not None and t_tot is not None) else "-"
             rt_cell = f"**{t_rt:.2f}x**" if t_rt is not None else "-"
             sc_cell = f"**{t_sc:.1f}** / 100" if t_sc is not None else "-"
@@ -345,9 +393,23 @@ def render_scorecard(
             rating = rate_perf_score(t_sc, t_status if t_sc is None else "PASS")
             if t_fail > 0:
                 rating = f"⚠️ 含失败 ({t_fail} 项) · {rating}"
-            if t_sc is not None:
+            if t_sc is not None and tk in SCORING_PERF_TRACKS:
                 scored_tracks.append((float(t_sc), tk))
-            lines.append(f"| {PERF_TRACK_LABELS_ZH[tk]} | {cnt_cell} | {rt_cell} | {sc_cell} | {rating} |")
+            lines.append(f"| {PERF_TRACK_LABELS_ZH[tk]} | {role_cell} | {rk_cell} | {cnt_cell} | {rt_cell} | {sc_cell} | {rating} |")
+
+        mem_td = track_details.get("memory") if isinstance(track_details.get("memory"), dict) else {}
+        if mem_td.get("dual_latency"):
+            d_cyc = mem_td.get("memory_delay_cycles") or mem_delay_cycles
+            id_sc = f"**{mem_td['ideal_score']:.1f}**" if mem_td.get("ideal_score") is not None else "-"
+            dl_sc = f"**{mem_td['delayed_score']:.1f}**" if mem_td.get("delayed_score") is not None else "-"
+            sy_sc = f"**{mem_td['score']:.1f}**" if mem_td.get("score") is not None else "-"
+            sd_rt = f"`{mem_td['slowdown_ratio']:.2f}x`" if mem_td.get("slowdown_ratio") is not None else "-"
+            lines.extend([
+                "",
+                f"#### 💾 访存赛道双存储延迟子项（`lat=0` 片上 SRAM + `lat={d_cyc}` 片外延迟）",
+                "",
+                f"- 片上零等待 (`lat=0`)：{id_sc} · 片外延迟 (`lat={d_cyc}`)：{dl_sc} · 几何合成访存分：{sy_sc} · 片外降速敏感度 (`delayed/ideal`)：{sd_rt}",
+            ])
 
         if len(scored_tracks) >= 2:
             scored_tracks.sort(key=lambda x: x[0], reverse=True)
@@ -356,7 +418,7 @@ def render_scorecard(
             lines.extend([
                 "",
                 f"- **优势赛道**：`{best_t[1]}` (**{best_t[0]:.1f}**)",
-                f"- **相对薄弱赛道**：`{worst_t[1]}` (**{worst_t[0]:.1f}**)",
+                f"- **短板赛道 (`Min-Track`)**：`{worst_t[1]}` (**{worst_t[0]:.1f}**)",
             ])
 
     if public_perf_rows:

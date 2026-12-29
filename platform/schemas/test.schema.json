@@ -28,8 +28,8 @@
       "description": "可选：测试可见性（public=主仓公开集，默认；hidden=主仓外私有隐藏集，失败时严格脱敏不泄漏输入、日志与黄金答案）"
     },
     "perf_track": {
-      "enum": ["compute", "control", "memory", "composite"],
-      "description": "可选：性能基准所属能力赛道（compute=计算 / control=控制流 / memory=访存 / composite=综合），用于对外按赛道聚合评分而不暴露单题名"
+      "enum": ["compute", "control", "memory", "e2e_ref", "composite"],
+      "description": "可选：性能基准所属能力赛道（compute=计算 / control=控制流 / memory=访存 / e2e_ref=端到端综合参考组[不参与主榜加权]；保留 composite 兼容历史数据），用于对外按赛道聚合评分而不暴露单题名"
     },
     "benchmark_tier": {
       "enum": ["shortened_sim", "formal_hardware"],

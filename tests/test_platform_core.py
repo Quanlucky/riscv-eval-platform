@@ -670,7 +670,7 @@ class TestSceneAProvenance(unittest.TestCase):
                 comment_marker="<!-- riscv-eval-scorecard-formal:ibex -->",
             )
             self.assertIn("<!-- riscv-eval-scorecard-formal:ibex -->", formal_card)
-            self.assertIn("综合总分 (`Composite`)", formal_card)
+            self.assertIn("性能总分 (`Overall Perf`, 两级几何平均)", formal_card)
             self.assertNotIn("初审回退参考分", formal_card)
 
     def test_commit_mismatch_and_dirty_repo_rejected(self) -> None:

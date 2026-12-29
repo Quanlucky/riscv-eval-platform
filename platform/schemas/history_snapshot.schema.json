@@ -171,6 +171,20 @@
           "enum": ["shortened_sim", "formal_hardware", "mixed"],
           "description": "可选：本次快照对应的评测档位（shortened_sim=缩短仿真估算 / formal_hardware=正式硬件全量 / mixed=混合档位）"
         },
+        "scoring_version": {
+          "type": ["string", "null"],
+          "description": "可选：打分算法版本标识（如 v2_hierarchical_geomean / v1_linear_65_25_10），用于跨版本 Diff 自动提示口径变更"
+        },
+        "track_weights": {
+          "type": ["object", "null"],
+          "description": "可选：正交三赛道加权几何平均权重（默认 compute/control/memory 等权 1/3）",
+          "additionalProperties": { "type": "number", "minimum": 0, "maximum": 1 }
+        },
+        "memory_delay_cycles": {
+          "type": ["integer", "null"],
+          "minimum": 0,
+          "description": "可选：访存赛道双延迟口径的片外附加等待周期数（0=仅理想片上 SRAM；>0 如 6 表示 lat=0 与 lat=N 双延迟几何合成）"
+        },
         "toolchain": {
           "type": "object",
           "required": ["gcc", "verilator", "ghdl"],
@@ -270,19 +284,36 @@
         "eligible_for_rank": { "type": "boolean" },
         "gate_blocked": { "type": "boolean" },
         "composite_score": { "type": ["number", "null"], "minimum": 0 },
+        "overall_perf_score": { "type": ["number", "null"], "minimum": 0 },
         "perf_score": { "type": ["number", "null"], "minimum": 0 },
         "embench_perf_score": { "type": ["number", "null"], "minimum": 0 },
         "perf_track_scores": {
           "type": ["object", "null"],
           "additionalProperties": false,
-          "description": "可选：四赛道性能聚合得分（compute / control / memory / composite，相对基线标杆 100.0）",
+          "description": "可选：性能赛道聚合得分（正交三赛道 compute / control / memory + 不计权端到端参考组 e2e_ref，保留 composite 兼容历史数据）",
           "properties": {
             "compute": { "type": ["number", "null"], "minimum": 0 },
             "control": { "type": ["number", "null"], "minimum": 0 },
             "memory": { "type": ["number", "null"], "minimum": 0 },
+            "e2e_ref": { "type": ["number", "null"], "minimum": 0 },
             "composite": { "type": ["number", "null"], "minimum": 0 }
           }
         },
+        "memory_sub_scores": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "description": "可选：访存赛道双存储延迟子项（片上 lat=0 / 片外 lat=N 与降速敏感度）",
+          "properties": {
+            "delay_cycles": { "type": ["integer", "null"], "minimum": 0 },
+            "ideal_score": { "type": ["number", "null"], "minimum": 0 },
+            "delayed_score": { "type": ["number", "null"], "minimum": 0 },
+            "slowdown_ratio": { "type": ["number", "null"], "exclusiveMinimum": 0 }
+          }
+        },
+        "pareto_optimal": { "type": ["boolean", "null"] },
+        "min_track_score": { "type": ["number", "null"], "minimum": 0 },
+        "balance_ratio": { "type": ["number", "null"], "minimum": 0, "maximum": 1 },
+        "arch_profile_tag": { "type": ["string", "null"] },
         "compliance_score": { "type": ["number", "null"], "minimum": 0, "maximum": 100 },
         "code_density_score": { "type": ["number", "null"], "minimum": 0 },
         "cycle_ratio": { "type": ["number", "null"], "exclusiveMinimum": 0 },

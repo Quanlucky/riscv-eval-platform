@@ -130,7 +130,8 @@ TRACK_LABELS_ZH: dict[str, str] = {
     "perf_compute": "计算密集赛道 (perf_compute)",
     "perf_control": "控制流密集赛道 (perf_control)",
     "perf_memory": "访存密集赛道 (perf_memory)",
-    "perf_composite": "综合应用赛道 (perf_composite)",
+    "perf_e2e_ref": "端到端综合参考组 (perf_e2e_ref · 不计权)",
+    "perf_composite": "综合应用赛道 (perf_composite · 历史兼容)",
     "perf_all": "全部隐藏性能基准合计 (perf_all)",
     "hidden_other": "其他隐藏基准合计 (hidden_other)",
 }
@@ -411,13 +412,13 @@ def aggregate_profiles(
 
 
 def _load_track_membership(extra_bench_dirs: list[Path]) -> dict[str, str]:
-    """从隐藏题 test.yaml 的 perf_track 字段及仓外 suites/perf_{compute,control,memory,composite}.yaml 自动读取各性能程序所属赛道。"""
+    """从隐藏题 test.yaml 的 perf_track 字段及仓外 suites/perf_{compute,control,memory,e2e_ref,composite}.yaml 自动读取各性能程序所属赛道。"""
     mapping: dict[str, str] = {}
     search_roots = [REPO_ROOT / "platform" / "suites"] + [d / "suites" for d in extra_bench_dirs]
     for sroot in search_roots:
         if not sroot.is_dir():
             continue
-        for track in ("perf_compute", "perf_control", "perf_memory", "perf_composite"):
+        for track in ("perf_compute", "perf_control", "perf_memory", "perf_e2e_ref", "perf_composite"):
             yp = sroot / f"{track}.yaml"
             if not yp.is_file():
                 continue
@@ -439,7 +440,7 @@ def _load_track_membership(extra_bench_dirs: list[Path]) -> dict[str, str]:
                 continue
             pt = doc.get("perf_track")
             tn = doc.get("name")
-            if isinstance(tn, str) and pt in ("compute", "control", "memory", "composite"):
+            if isinstance(tn, str) and pt in ("compute", "control", "memory", "e2e_ref", "composite"):
                 mapping[tn] = f"perf_{pt}"
     return mapping
 
@@ -743,6 +744,7 @@ def _collect_one_test(
                 "host_timer_samples": None,
             }
             must_have_telemetry = core_cfg.run_script.name in ("run_axi4_core.sh", "run_picorv32.sh")
+            measure_cfg = doc.get("measure_region") or {}
             t_err = runner.verify_host_timer_integrity(
                 cyc_val,
                 host_tel,
@@ -750,6 +752,11 @@ def _collect_one_test(
                 suite=suite,
                 require_host_telemetry=must_have_telemetry,
                 overhead_scale=max(1.0, core_cfg.cycle_scale * wait_scale),
+                max_pre_cycles=measure_cfg.get("max_pre_cycles"),
+                max_post_cycles=measure_cfg.get("max_post_cycles"),
+                max_pre_ratio=measure_cfg.get("max_pre_ratio"),
+                max_post_ratio=measure_cfg.get("max_post_ratio"),
+                max_overhead_ratio=measure_cfg.get("max_overhead_ratio"),
             )
             if t_err:
                 st = runner.ST_FAIL_SIM
@@ -1148,7 +1155,7 @@ def main(argv: list[str] | None = None) -> int:
         if pub_items:
             tracks_out.append(aggregate_profiles(pub_items, group_key="public_l1"))
         assigned_hidden_names: set[str] = set()
-        for tr_key in ("perf_compute", "perf_control", "perf_memory", "perf_composite"):
+        for tr_key in ("perf_compute", "perf_control", "perf_memory", "perf_e2e_ref", "perf_composite"):
             grp = [p for p in raw_profiles if track_map.get(p["name"]) == tr_key]
             if grp:
                 tracks_out.append(aggregate_profiles(grp, group_key=tr_key))

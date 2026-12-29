@@ -13,14 +13,19 @@ on:
         default: ""
         type: string
       suite_file:
-        description: "传给 runner.py --suite-file 的声明式测试组合（默认 full.yaml：公开 28 项 L1 功能含 rv32uc_rvc；若仓库配置了 HIDDEN_BENCH_REPO/TOKEN 则自动叠加 27 项隐藏统一 -O2 性能基准合共 55 项；可选 smoke / func / func_rv32i / func_rv32im / func_rv32imc / rv32i）"
+        description: "传给 runner.py --suite-file 的声明式测试组合（默认 full.yaml：公开 28 项 L1 功能含 rv32uc_rvc；若配置了隐藏性能集则自动叠加正交三赛道+端到端参考组性能基准；可选 smoke / func / func_rv32i / func_rv32im / func_rv32imc / rv32i）"
         required: false
         default: "platform/suites/full.yaml"
         type: string
       mem_latency:
-        description: "可选：覆盖 SRAM 固定额外访存等待周期数（0 = 默认 1 周期基线，>0 如 4/8 模拟片外存储延迟）"
+        description: "可选：覆盖全局 SRAM 固定额外访存等待周期数（0 = 默认基线并启用访存赛道双延迟口径，>0 如 4/8 模拟全局片外存储延迟）"
         required: false
         default: "0"
+        type: string
+      memory_delay_cycles:
+        description: "可选：访存赛道双延迟口径的片外附加等待周期数（默认 6，传 0 关闭双延迟重跑）"
+        required: false
+        default: "6"
         type: string
       mem_stall_seed:
         description: "可选：覆盖确定性随机总线反压种子（0 = 关闭，非 0 如 42 开启 xorshift32 随机反压）"
@@ -384,6 +389,7 @@ jobs:
       TARGET_CORE: ${{ matrix.core }}
       SUITE_FILE: ${{ inputs.suite_file || 'platform/suites/full.yaml' }}
       MEM_LATENCY_INPUT: ${{ inputs.mem_latency || '0' }}
+      MEMORY_DELAY_CYCLES_INPUT: ${{ inputs.memory_delay_cycles || '6' }}
       MEM_STALL_SEED_INPUT: ${{ inputs.mem_stall_seed || '0' }}
       PICORV32_COMMIT: "ef203c2b0a3fb793280f5114941416c425c5b461"
       PICORV32_DIR: "/tmp/_picorv32_local"
@@ -583,6 +589,8 @@ jobs:
           EXTRA_MEM_ARGS=()
           if [ "${MEM_LATENCY_INPUT:-0}" != "0" ]; then
             EXTRA_MEM_ARGS+=(--mem-latency "$MEM_LATENCY_INPUT")
+          elif [ -n "${MEMORY_DELAY_CYCLES_INPUT:-}" ]; then
+            EXTRA_MEM_ARGS+=(--memory-delay-cycles "$MEMORY_DELAY_CYCLES_INPUT")
           fi
           if [ "${MEM_STALL_SEED_INPUT:-0}" != "0" ]; then
             EXTRA_MEM_ARGS+=(--mem-stall-seed "$MEM_STALL_SEED_INPUT")

@@ -370,12 +370,28 @@ class SuiteConfig:
 VIS_PUBLIC = "public"
 VIS_HIDDEN = "hidden"
 
-PERF_TRACK_ORDER = ("compute", "control", "memory", "composite")
+SCORING_VERSION = "v2_hierarchical_geomean"
+DEFAULT_MEMORY_DELAY_CYCLES = 6
+SCORING_PERF_TRACKS = ("compute", "control", "memory")
+REFERENCE_PERF_TRACKS = ("e2e_ref",)
+LEGACY_PERF_TRACKS = ("composite",)
+PERF_TRACK_ORDER = ("compute", "control", "memory", "e2e_ref", "composite")
 PERF_TRACK_LABELS_ZH = {
     "compute": "计算赛道 (Compute)",
     "control": "控制流赛道 (Control)",
     "memory": "访存赛道 (Memory)",
-    "composite": "综合赛道 (Composite)",
+    "e2e_ref": "端到端参考组 (E2E Ref · 不计权)",
+    "composite": "综合赛道 (Composite · 历史兼容)",
+}
+PERF_TRACK_BADGE_META = {
+    "compute": ("🧮", "计算赛道 #1"),
+    "control": ("🔀", "控制赛道 #1"),
+    "memory": ("💾", "访存赛道 #1"),
+}
+DEFAULT_TRACK_WEIGHTS = {
+    "compute": round(1.0 / 3.0, 6),
+    "control": round(1.0 / 3.0, 6),
+    "memory": round(1.0 / 3.0, 6),
 }
 VALID_PERF_TRACKS = frozenset(PERF_TRACK_ORDER)
 
@@ -537,6 +553,10 @@ def sanitize_result_for_output(r: TestResult, alias_name: str | None = None) -> 
         visibility=VIS_HIDDEN,
         benchmark_tier=r.benchmark_tier,
         perf_track=r.perf_track,
+        delayed_cycles=None,
+        delayed_status=r.delayed_status,
+        delayed_bus_wait_cycles=None,
+        memory_delay_cycles=r.memory_delay_cycles,
     )
 
 
@@ -615,8 +635,27 @@ def compute_hidden_perf_summary(results: list[TestResult]) -> dict:
         t_items = [r for r in hid if r.suite in PERF_SUITES and r.perf_track == trk]
         if t_items:
             tb = _bucket(t_items)
+            if trk == "memory":
+                d_items = [r for r in t_items if r.memory_delay_cycles and r.memory_delay_cycles > 0]
+                if d_items:
+                    delay_n = d_items[0].memory_delay_cycles
+                    d_pass = sum(1 for r in d_items if r.delayed_status == ST_PASS)
+                    d_fail = sum(1 for r in d_items if r.delayed_status in FAIL_STATES)
+                    sd_ratios = [
+                        r.delayed_cycles / r.cycles
+                        for r in d_items
+                        if r.status == ST_PASS and r.delayed_status == ST_PASS and r.cycles and r.delayed_cycles
+                    ]
+                    sd_gm = _geomean(sd_ratios)
+                    tb["dual_latency"] = True
+                    tb["memory_delay_cycles"] = delay_n
+                    tb["delayed_pass"] = d_pass
+                    tb["delayed_fail"] = d_fail
+                    tb["slowdown_ratio"] = round(sd_gm, 3) if sd_gm else None
+                    if d_fail > 0 and trk not in failed_tracks:
+                        failed_tracks.append(trk)
             tracks[trk] = tb
-            if tb["fail"] > 0 or tb["gated"] > 0:
+            if (tb["fail"] > 0 or tb["gated"] > 0) and trk not in failed_tracks:
                 failed_tracks.append(trk)
     untracked_perf = [r for r in hid if r.suite in PERF_SUITES and r.perf_track not in VALID_PERF_TRACKS]
     if untracked_perf:
@@ -626,9 +665,11 @@ def compute_hidden_perf_summary(results: list[TestResult]) -> dict:
             failed_tracks.append("other")
 
     overall = _bucket(hid)
+    mem_delay_vals = sorted({r.memory_delay_cycles for r in hid if r.memory_delay_cycles and r.memory_delay_cycles > 0})
     return {
         "has_hidden": True,
         **overall,
+        "memory_delay_cycles": mem_delay_vals[0] if mem_delay_vals else 0,
         "tracks": tracks,
         "failed_tracks": failed_tracks,
     }
@@ -656,6 +697,10 @@ class TestResult:
     visibility: str = VIS_PUBLIC
     benchmark_tier: str = TIER_SHORTENED
     perf_track: str | None = None
+    delayed_cycles: int | None = None
+    delayed_status: str | None = None
+    delayed_bus_wait_cycles: int | None = None
+    memory_delay_cycles: int | None = None
 
 
 def compute_tier_summary(results: list[TestResult]) -> dict:
@@ -1766,12 +1811,23 @@ def evaluate_certification(
     perf_pass = sum(1 for r in perf_res if r.status == ST_PASS)
     perf_skip = sum(1 for r in perf_res if r.status == ST_SKIP)
     perf_gated = sum(1 for r in perf_res if r.status == ST_SKIP_GATED)
-    perf_fail_cnt = sum(1 for r in perf_res if r.status in FAIL_STATES)
+    perf_delayed_fails = [r for r in perf_res if r.status == ST_PASS and r.delayed_status in FAIL_STATES]
+    perf_fail_cnt = sum(1 for r in perf_res if r.status in FAIL_STATES) + len(perf_delayed_fails)
     perf_failed = _summarize_failed_names(
         perf_res, include_hidden_rows=include_hidden_rows, alias_map=alias_map, hidden_kind="perf"
     )
+    if perf_delayed_fails:
+        pub_df = [f"{r.name}[lat={r.memory_delay_cycles}]" for r in perf_delayed_fails if r.visibility != VIS_HIDDEN]
+        hid_df = [r for r in perf_delayed_fails if r.visibility == VIS_HIDDEN]
+        perf_failed.extend(pub_df)
+        if hid_df:
+            if include_hidden_rows:
+                amap = alias_map or {}
+                perf_failed.extend(f"{amap.get(r.name, r.name)}[lat={r.memory_delay_cycles}]" for r in hid_df)
+            else:
+                perf_failed.append(f"hidden:memory_delayed ({len(hid_df)})")
 
-    all_fail_cnt = sum(1 for r in results if r.status in FAIL_STATES)
+    all_fail_cnt = sum(1 for r in results if r.status in FAIL_STATES) + len(perf_delayed_fails)
 
     func_compat_denom = len(func_res) - func_skip
     func_compat_pct = round(100.0 * func_pass / func_compat_denom, 1) if func_compat_denom > 0 else None
@@ -1868,10 +1924,17 @@ def format_markdown_table(
         pub_s, hid_s = vis_summary["public"], vis_summary["hidden"]
         pub_pct = f"{pub_s['compat_pass_rate_pct']:.1f}%" if pub_s["compat_pass_rate_pct"] is not None else "-"
         hid_pct = f"{hid_s['compat_pass_rate_pct']:.1f}%" if hid_s["compat_pass_rate_pct"] is not None else "-"
-        omit_note = "对外仅公开四赛道聚合统计，不输出隐藏逐题明细" if not include_hidden_rows else "隐藏用例失败严格脱敏"
+        omit_note = "对外仅公开正交三赛道与端到端参考组聚合统计，不输出隐藏逐题明细" if not include_hidden_rows else "隐藏用例失败严格脱敏"
         lines.append(
             f"- 公开 / 隐藏分项：公开集 `{pub_s['pass']}/{pub_s['total']}` ({pub_pct}) | "
             f"🔒 隐藏集 `{hid_s['pass']}/{hid_s['total']}` ({hid_pct})（{omit_note}）"
+        )
+    if hidden_summary.get("memory_delay_cycles"):
+        mem_tb = (hidden_summary.get("tracks") or {}).get("memory") or {}
+        sd_s = f"{mem_tb['slowdown_ratio']:.2f}x" if mem_tb.get("slowdown_ratio") else "-"
+        lines.append(
+            f"- 访存赛道双延迟口径：`lat=0` 片上 SRAM + `lat={hidden_summary['memory_delay_cycles']}` 片外延迟"
+            f"（片外通过 `{mem_tb.get('delayed_pass', 0)}/{mem_tb.get('total', 0)}` · 几何平均降速比 `{sd_s}`）"
         )
     tier_summary = compute_tier_summary(raw_results)
     lines.append(
@@ -2117,9 +2180,61 @@ def run_single_core(
     mem_stall_max: int | None = None,
     opt_override: str | None = None,
     sandbox_cfg: SandboxConfig | None = None,
+    memory_delay_cycles: int | None = None,
 ) -> tuple[list[TestResult], float, dict]:
     t_all = time.monotonic()
     results: list[TestResult] = list(schema_errors)
+
+    def _resolve_memory_delay() -> int:
+        if memory_delay_cycles is not None:
+            return max(0, int(memory_delay_cycles))
+        if mem_latency is not None and mem_latency > 0:
+            return 0
+        return DEFAULT_MEMORY_DELAY_CYCLES
+
+    def _maybe_run_dual_latency_memory(
+        cur_results: list[TestResult],
+        candidate_tasks: list[tuple[Path, dict]],
+    ) -> None:
+        eff_delay = _resolve_memory_delay()
+        if eff_delay <= 0:
+            return
+        res_by_name = {r.name: r for r in cur_results}
+        mem_tasks = [
+            (yp, doc) for yp, doc in candidate_tasks
+            if doc.get("suite") in PERF_SUITES
+            and doc.get("perf_track") == "memory"
+            and (res_by_name.get(doc["name"]) is not None)
+            and res_by_name[doc["name"]].status not in (ST_SKIP, ST_SKIP_GATED)
+        ]
+        if not mem_tasks:
+            return
+        print(
+            f"[MEM-DUAL] {core_cfg.name}: 访存赛道双延迟口径补充评测 "
+            f"(lat=0 已完成 -> 运行片外延迟 lat={eff_delay}, 共 {len(mem_tasks)} 项)..."
+        )
+        delayed_out_root = out_root / f"_mem_lat{eff_delay}"
+        delayed_res = _run_task_batch(
+            core_cfg,
+            mem_tasks,
+            delayed_out_root,
+            jobs,
+            timeout_s,
+            no_run,
+            ibex_trace,
+            eff_delay,
+            mem_stall_seed,
+            mem_stall_max,
+            opt_override,
+            sandbox_cfg,
+        )
+        for dr in delayed_res:
+            orig = res_by_name.get(dr.name)
+            if orig is not None:
+                orig.delayed_cycles = dr.cycles
+                orig.delayed_status = dr.status
+                orig.delayed_bus_wait_cycles = dr.bus_wait_cycles
+                orig.memory_delay_cycles = eff_delay
 
     if gate_func:
         func_tasks = [(yp, doc) for yp, doc in tasks if doc["suite"] in FUNC_SUITES]
@@ -2146,6 +2261,7 @@ def run_single_core(
                 t_vis = str(doc.get("visibility") or VIS_PUBLIC)
                 t_tier = str(doc.get("benchmark_tier") or TIER_SHORTENED)
                 t_rel = f"<hidden>/{doc['name']}" if t_vis == VIS_HIDDEN else safe_rel(yp.parent)
+                raw_trk = doc.get("perf_track")
                 results.append(
                     TestResult(
                         name=doc["name"],
@@ -2155,6 +2271,7 @@ def run_single_core(
                         reason=f"gated by --gate-func (failed: {reason_tail})",
                         visibility=t_vis,
                         benchmark_tier=t_tier if t_tier in VALID_TIERS else TIER_SHORTENED,
+                        perf_track=str(raw_trk) if raw_trk in VALID_PERF_TRACKS else None,
                     )
                 )
             gate_info = {
@@ -2186,6 +2303,7 @@ def run_single_core(
                         mem_latency, mem_stall_seed, mem_stall_max, opt_override, sandbox_cfg,
                     )
                 )
+                _maybe_run_dual_latency_memory(results, perf_tasks)
             else:
                 print(f"[GATE] {core_cfg.name}: 功能合规门禁 PASS（PASS={f_pass}, SKIP={f_skip}，无待执行性能项）")
             gate_info = {
@@ -2203,6 +2321,7 @@ def run_single_core(
                 mem_latency, mem_stall_seed, mem_stall_max, opt_override, sandbox_cfg,
             )
         )
+        _maybe_run_dual_latency_memory(results, tasks)
         failed_func = sorted(r.name for r in results if r.suite in FUNC_SUITES and r.status in FAIL_STATES)
         gate_info = {
             "enabled": False,
@@ -2257,34 +2376,52 @@ def _compute_perf_track_metrics(
     sub_maps: list[dict[str, TestResult]],
     raw_order: list[str],
     cert_map: dict[str, dict],
-) -> tuple[dict[str, dict[str, float | None]], dict[str, dict[str, dict]]]:
-    """按 perf_track (compute / control / memory / composite) 计算各核四赛道相对基线几何平均得分与通过统计。"""
+) -> tuple[
+    dict[str, dict[str, float | None]],
+    dict[str, dict[str, dict]],
+    dict[str, dict[str, float | None]],
+    dict[str, dict[str, float | None]],
+    int,
+]:
+    """按 perf_track (compute / control / memory / e2e_ref / legacy composite) 计算各核赛道几何平均得分与通过统计。
+
+    对于 memory 赛道，若结果中包含双存储延迟口径 (lat=0 与 lat=N)，自动计算:
+      - ideal_score  (lat=0 片上 SRAM)
+      - delayed_score (lat=N 片外延迟)
+      - slowdown_ratio = geomean(delayed_cycles / ideal_cycles)
+      - 合成赛道分 S_memory = sqrt(S_ideal * S_delayed)
+    同步返回全精度 raw_scores / raw_ratios 以保证二级加权几何平均严格满足基线无关性 (<1e-6)。
+    """
     scores_by_core: dict[str, dict[str, float | None]] = {
         c.name: {tk: None for tk in PERF_TRACK_ORDER} for c in sub_cfgs
     }
+    raw_scores_by_core: dict[str, dict[str, float | None]] = {
+        c.name: {tk: None for tk in PERF_TRACK_ORDER} for c in sub_cfgs
+    }
+    raw_ratios_by_core: dict[str, dict[str, float | None]] = {
+        c.name: {tk: None for tk in PERF_TRACK_ORDER} for c in sub_cfgs
+    }
     details_by_core: dict[str, dict[str, dict]] = {c.name: {} for c in sub_cfgs}
+    detected_mem_delay = 0
 
-    for trk in PERF_TRACK_ORDER:
-        t_order = [
-            n for n in raw_order
-            if sub_maps[0][n].suite in PERF_SUITES and sub_maps[0][n].perf_track == trk
-        ]
-        if not t_order:
-            for c in sub_cfgs:
-                details_by_core[c.name][trk] = {
-                    "score": None,
-                    "cycle_ratio": None,
-                    "pass": 0,
-                    "fail": 0,
-                    "skip": 0,
-                    "gated": 0,
-                    "total": 0,
-                }
-            continue
+    def _calc_single_pass_track(
+        t_order: list[str],
+        *,
+        use_delayed: bool = False,
+    ) -> tuple[
+        dict[str, float | None],
+        dict[str, float | None],
+        dict[str, tuple[int, int, int, int]],
+    ]:
+        def _status(r: TestResult) -> str:
+            return (r.delayed_status or ST_SKIP) if use_delayed else r.status
+
+        def _cycles(r: TestResult) -> int | None:
+            return r.delayed_cycles if use_delayed else r.cycles
 
         t_active = [
             i for i, m in enumerate(sub_maps)
-            if any(m[n].status == ST_PASS and m[n].cycles for n in t_order)
+            if any(_status(m[n]) == ST_PASS and _cycles(m[n]) for n in t_order)
         ]
         t_eligible = [
             i for i in t_active
@@ -2299,54 +2436,311 @@ def _compute_perf_track_metrics(
         t_ratios: dict[str, list[float]] = {c.name: [] for c in sub_cfgs}
         if t_pool:
             for n in t_order:
-                if all(sub_maps[i][n].status == ST_PASS and sub_maps[i][n].cycles for i in t_pool):
+                if all(_status(sub_maps[i][n]) == ST_PASS and _cycles(sub_maps[i][n]) for i in t_pool):
                     t_common.append(n)
-                    bcyc = t_base_map[n].cycles or 1
+                    bcyc = _cycles(t_base_map[n]) or 1
                     for i in t_pool:
                         cn = sub_cfgs[i].name
-                        t_ratios[cn].append(1.0 if cn == t_base_cfg.name else (sub_maps[i][n].cycles / bcyc))
+                        ccyc = _cycles(sub_maps[i][n]) or 1
+                        t_ratios[cn].append(1.0 if cn == t_base_cfg.name else (ccyc / bcyc))
             for i in t_active:
                 if i in t_pool:
                     continue
                 cn = sub_cfgs[i].name
                 for n in t_order:
                     r0, r1 = t_base_map[n], sub_maps[i][n]
-                    if r0.status == ST_PASS and r1.status == ST_PASS and r0.cycles and r1.cycles:
-                        t_ratios[cn].append(r1.cycles / r0.cycles)
+                    if (
+                        _status(r0) == ST_PASS and _status(r1) == ST_PASS
+                        and _cycles(r0) and _cycles(r1)
+                    ):
+                        t_ratios[cn].append((_cycles(r1) or 1) / (_cycles(r0) or 1))
 
+        out_scores: dict[str, float | None] = {}
+        out_ratios: dict[str, float | None] = {}
+        out_counts: dict[str, tuple[int, int, int, int]] = {}
         for i, (c, m) in enumerate(zip(sub_cfgs, sub_maps)):
             cn = c.name
-            t_pass = sum(1 for n in t_order if m[n].status == ST_PASS)
-            t_skip = sum(1 for n in t_order if m[n].status == ST_SKIP)
-            t_gated = sum(1 for n in t_order if m[n].status == ST_SKIP_GATED)
-            t_fail = sum(1 for n in t_order if m[n].status in FAIL_STATES)
+            t_pass = sum(1 for n in t_order if _status(m[n]) == ST_PASS)
+            t_skip = sum(1 for n in t_order if _status(m[n]) == ST_SKIP)
+            t_gated = sum(1 for n in t_order if _status(m[n]) == ST_SKIP_GATED)
+            t_fail = sum(1 for n in t_order if _status(m[n]) in FAIL_STATES)
             t_denom = len(t_order) - t_skip - t_gated
 
-            gm_val: float | None = None
-            sc_val: float | None = None
+            gm_raw: float | None = None
+            raw_sc: float | None = None
             if t_common and i in t_active:
                 gm_raw = 1.0 if cn == t_base_cfg.name else _geomean(t_ratios[cn])
                 if gm_raw and gm_raw > 0:
-                    gm_val = round(gm_raw, 3)
                     raw_sc = 100.0 / gm_raw
                     if t_denom > 0 and t_pass < t_denom:
                         raw_sc *= t_pass / t_denom
-                    sc_val = round(raw_sc, 1)
             elif t_denom > 0 and t_pass == 0:
-                sc_val = 0.0
+                raw_sc = 0.0
 
-            scores_by_core[cn][trk] = sc_val
-            details_by_core[cn][trk] = {
-                "score": sc_val,
-                "cycle_ratio": gm_val,
-                "pass": t_pass,
-                "fail": t_fail,
-                "skip": t_skip,
-                "gated": t_gated,
-                "total": len(t_order),
-            }
+            out_scores[cn] = raw_sc
+            out_ratios[cn] = gm_raw
+            out_counts[cn] = (t_pass, t_fail, t_skip, t_gated)
+        return out_scores, out_ratios, out_counts
 
-    return scores_by_core, details_by_core
+    for trk in PERF_TRACK_ORDER:
+        is_weighted = trk in SCORING_PERF_TRACKS
+        t_order = [
+            n for n in raw_order
+            if sub_maps[0][n].suite in PERF_SUITES and sub_maps[0][n].perf_track == trk
+        ]
+        if not t_order:
+            for c in sub_cfgs:
+                details_by_core[c.name][trk] = {
+                    "score": None,
+                    "raw_score": None,
+                    "cycle_ratio": None,
+                    "weighted": is_weighted,
+                    "pass": 0,
+                    "fail": 0,
+                    "skip": 0,
+                    "gated": 0,
+                    "total": 0,
+                }
+            continue
+
+        ideal_sc_map, ideal_rt_map, ideal_cnt_map = _calc_single_pass_track(t_order, use_delayed=False)
+
+        has_dual_delay = False
+        trk_delay_cycles = 0
+        if trk == "memory":
+            delay_vals = [
+                int(m[n].memory_delay_cycles)
+                for m in sub_maps
+                for n in t_order
+                if m[n].memory_delay_cycles and int(m[n].memory_delay_cycles) > 0
+            ]
+            if delay_vals:
+                has_dual_delay = True
+                trk_delay_cycles = delay_vals[0]
+                detected_mem_delay = trk_delay_cycles
+
+        delayed_sc_map: dict[str, float | None] = {}
+        delayed_rt_map: dict[str, float | None] = {}
+        delayed_cnt_map: dict[str, tuple[int, int, int, int]] = {}
+        if has_dual_delay:
+            delayed_sc_map, delayed_rt_map, delayed_cnt_map = _calc_single_pass_track(
+                t_order, use_delayed=True
+            )
+
+        for c, m in zip(sub_cfgs, sub_maps):
+            cn = c.name
+            t_pass, t_fail, t_skip, t_gated = ideal_cnt_map[cn]
+            s_ideal = ideal_sc_map[cn]
+            r_ideal = ideal_rt_map[cn]
+
+            if has_dual_delay:
+                d_pass, d_fail, _, _ = delayed_cnt_map[cn]
+                s_delayed = delayed_sc_map[cn]
+                r_delayed = delayed_rt_map[cn]
+                sd_ratios = [
+                    m[n].delayed_cycles / m[n].cycles
+                    for n in t_order
+                    if m[n].status == ST_PASS
+                    and m[n].delayed_status == ST_PASS
+                    and m[n].cycles
+                    and m[n].delayed_cycles
+                ]
+                sd_gm = _geomean(sd_ratios)
+
+                if s_ideal is not None and s_delayed is not None:
+                    if s_ideal > 0.0 and s_delayed > 0.0:
+                        raw_sc = math.sqrt(s_ideal * s_delayed)
+                        raw_rt = math.sqrt(r_ideal * r_delayed) if (r_ideal and r_delayed) else None
+                    else:
+                        raw_sc = 0.0
+                        raw_rt = None
+                else:
+                    raw_sc = s_ideal
+                    raw_rt = r_ideal
+
+                scores_by_core[cn][trk] = round(raw_sc, 1) if raw_sc is not None else None
+                raw_scores_by_core[cn][trk] = raw_sc
+                raw_ratios_by_core[cn][trk] = raw_rt
+                details_by_core[cn][trk] = {
+                    "score": round(raw_sc, 1) if raw_sc is not None else None,
+                    "raw_score": round(raw_sc, 9) if raw_sc is not None else None,
+                    "cycle_ratio": round(raw_rt, 3) if raw_rt is not None else None,
+                    "weighted": is_weighted,
+                    "pass": t_pass,
+                    "fail": t_fail,
+                    "skip": t_skip,
+                    "gated": t_gated,
+                    "total": len(t_order),
+                    "dual_latency": True,
+                    "memory_delay_cycles": trk_delay_cycles,
+                    "ideal_score": round(s_ideal, 1) if s_ideal is not None else None,
+                    "ideal_raw_score": round(s_ideal, 9) if s_ideal is not None else None,
+                    "ideal_cycle_ratio": round(r_ideal, 3) if r_ideal is not None else None,
+                    "ideal_pass": t_pass,
+                    "delayed_score": round(s_delayed, 1) if s_delayed is not None else None,
+                    "delayed_raw_score": round(s_delayed, 9) if s_delayed is not None else None,
+                    "delayed_cycle_ratio": round(r_delayed, 3) if r_delayed is not None else None,
+                    "delayed_pass": d_pass,
+                    "delayed_fail": d_fail,
+                    "slowdown_ratio": round(sd_gm, 3) if sd_gm is not None else None,
+                }
+            else:
+                scores_by_core[cn][trk] = round(s_ideal, 1) if s_ideal is not None else None
+                raw_scores_by_core[cn][trk] = s_ideal
+                raw_ratios_by_core[cn][trk] = r_ideal
+                details_by_core[cn][trk] = {
+                    "score": round(s_ideal, 1) if s_ideal is not None else None,
+                    "raw_score": round(s_ideal, 9) if s_ideal is not None else None,
+                    "cycle_ratio": round(r_ideal, 3) if r_ideal is not None else None,
+                    "weighted": is_weighted,
+                    "pass": t_pass,
+                    "fail": t_fail,
+                    "skip": t_skip,
+                    "gated": t_gated,
+                    "total": len(t_order),
+                }
+
+    return scores_by_core, details_by_core, raw_scores_by_core, raw_ratios_by_core, detected_mem_delay
+
+
+def _compute_pareto_and_track_profiles(
+    entries: list[dict],
+    active_scoring_tracks: list[str],
+    track_raw_scores: dict[str, dict[str, float | None]],
+) -> dict[str, list[dict]]:
+    """计算三赛道独立排名、单项冠军徽章、Min-Track/均衡度、帕累托最优前沿与微架构定位标签。"""
+    eps = 1e-9
+    track_rankings: dict[str, list[dict]] = {}
+
+    for e in entries:
+        e["track_ranks"] = {}
+        e["track_badges"] = []
+        e["min_track_name"] = None
+        e["min_track_score"] = None
+        e["max_track_name"] = None
+        e["max_track_score"] = None
+        e["balance_ratio"] = None
+        e["pareto_optimal"] = False
+        e["arch_profile_tag"] = None
+
+    if not active_scoring_tracks:
+        return track_rankings
+
+    # 1) 各赛道独立分榜与单项冠军徽章（仅对 eligible_for_rank 正式核排正式名次；DISQUALIFIED 核列参考且不占 #1）
+    for trk in active_scoring_tracks:
+        eligible_scored: list[tuple[float, dict]] = []
+        disq_scored: list[tuple[float, dict]] = []
+        for e in entries:
+            cn = e["core"]
+            rs = track_raw_scores.get(cn, {}).get(trk)
+            if rs is None:
+                continue
+            if e.get("eligible_for_rank"):
+                eligible_scored.append((float(rs), e))
+            else:
+                disq_scored.append((float(rs), e))
+        eligible_scored.sort(key=lambda x: (-x[0], x[1]["core"]))
+        disq_scored.sort(key=lambda x: (-x[0], x[1]["core"]))
+
+        ranked_rows: list[dict] = []
+        prev_val: float | None = None
+        prev_rank = 0
+        for idx, (val, e) in enumerate(eligible_scored):
+            if val <= 0.0:
+                rk = None
+            elif prev_val is not None and abs(val - prev_val) <= eps:
+                rk = prev_rank
+            else:
+                rk = idx + 1
+                prev_rank = rk
+                prev_val = val
+            e["track_ranks"][trk] = rk
+            if rk == 1 and trk in PERF_TRACK_BADGE_META:
+                icon, lbl = PERF_TRACK_BADGE_META[trk]
+                e["track_badges"].append({
+                    "track": trk,
+                    "rank": 1,
+                    "icon": icon,
+                    "label": lbl,
+                })
+            ranked_rows.append({
+                "rank": rk,
+                "core": e["core"],
+                "display_name": e["display_name"],
+                "score": round(val, 1),
+                "certification": e["certification"],
+                "eligible_for_rank": True,
+            })
+        for val, e in disq_scored:
+            e["track_ranks"][trk] = None
+            ranked_rows.append({
+                "rank": None,
+                "core": e["core"],
+                "display_name": e["display_name"],
+                "score": round(val, 1),
+                "certification": e["certification"],
+                "eligible_for_rank": False,
+            })
+        track_rankings[trk] = ranked_rows
+
+    # 2) Min-Track、均衡度 (min/max) 与可读定位标签
+    for e in entries:
+        cn = e["core"]
+        vec = {
+            tk: float(track_raw_scores[cn][tk])
+            for tk in active_scoring_tracks
+            if track_raw_scores.get(cn, {}).get(tk) is not None
+        }
+        if not vec:
+            continue
+        min_tk = min(vec, key=lambda k: vec[k])
+        max_tk = max(vec, key=lambda k: vec[k])
+        min_v, max_v = vec[min_tk], vec[max_tk]
+        e["min_track_name"] = min_tk
+        e["min_track_score"] = round(min_v, 1)
+        e["max_track_name"] = max_tk
+        e["max_track_score"] = round(max_v, 1)
+        bal = (min_v / max_v) if max_v > 0.0 else 0.0
+        e["balance_ratio"] = round(bal, 3)
+
+        if len(vec) >= 2:
+            if min_v <= 0.0:
+                e["arch_profile_tag"] = "⚠️ 赛道短板/未全通"
+            elif bal >= 0.88:
+                e["arch_profile_tag"] = "⚖️ 均衡通用型"
+            elif max_tk == "compute":
+                e["arch_profile_tag"] = "🧮 算力特化型"
+            elif max_tk == "control":
+                e["arch_profile_tag"] = "🔀 控制优势型"
+            elif max_tk == "memory":
+                e["arch_profile_tag"] = "💾 访存优势型"
+
+    # 3) 帕累托最优前沿判定（严格限定 eligible_for_rank 正式核，DISQUALIFIED 核永不支配且不上前沿）
+    pareto_candidates: list[tuple[dict, list[float]]] = []
+    for e in entries:
+        if not e.get("eligible_for_rank"):
+            e["pareto_optimal"] = False
+            continue
+        cn = e["core"]
+        vec_vals = [track_raw_scores.get(cn, {}).get(tk) for tk in active_scoring_tracks]
+        if any(v is None or float(v) <= 0.0 for v in vec_vals):
+            e["pareto_optimal"] = False
+            continue
+        pareto_candidates.append((e, [float(v) for v in vec_vals]))
+
+    for idx_x, (ex, vx) in enumerate(pareto_candidates):
+        dominated = False
+        for idx_y, (_, vy) in enumerate(pareto_candidates):
+            if idx_x == idx_y:
+                continue
+            if all(vy[d] >= vx[d] - eps for d in range(len(vx))) and any(
+                vy[d] > vx[d] + eps for d in range(len(vx))
+            ):
+                dominated = True
+                break
+        ex["pareto_optimal"] = not dominated
+
+    return track_rankings
 
 
 def build_comparison_report(
@@ -2633,22 +3027,33 @@ def build_comparison_report(
         "isa_tracks": sorted({c.isa_track for c in cfgs}),
         "isa_probe_checks": {cn: probe_map[cn] for cn in core_names if probe_map[cn] is not None},
         "provenance_attestations": {cn: prov_map[cn] for cn in core_names if prov_map[cn] is not None},
+        "scoring_version": SCORING_VERSION,
+        "track_weights": dict(DEFAULT_TRACK_WEIGHTS),
+        "memory_delay_cycles": 0,
         "scoring_formula": {
-            "default_weights": {"perf": 0.65, "compliance": 0.25, "code_density": 0.10},
-            "perf_definition": "100 / geomean_perf_cycle_ratio (baseline = 100.0，严格剥离功能短单测，仅基于统一 -O2 性能基准组共同 PASS 交集计算几何平均，并按计算/控制流/访存/综合四赛道分别汇总)",
-            "compliance_definition": "L1 核心功能合规组 (28 项：RV32I 榜 18 项 / RV32IM 榜 27 项 / RV32IMC 榜 28 项含 rv32uc_rvc) 专责认证资格（CERTIFIED=零缺陷正式上榜；DISQUALIFIED=含功能失败，不占正式名次、仅作性能参考）；合规分按兼容集正确率 100 * PASS/(TOTAL-SKIP) 计分",
-            "code_density_definition": "100 * geomean(base_text_bytes / core_text_bytes) over common bench workloads",
-            "coremark_disclaimer": "CoreMark/MHz 为统一 MMIO 计时下的周期级仿真估算值（标准榜统一 -O2 1 轮，极限榜可选 -Os/-O3，未达 EEMBC ≥10s 官方申报时长要求），仅用于平台内横向对比，非官方认证成绩",
+            "version": SCORING_VERSION,
+            "track_weights": dict(DEFAULT_TRACK_WEIGHTS),
+            "scoring_tracks": list(SCORING_PERF_TRACKS),
+            "reference_tracks": list(REFERENCE_PERF_TRACKS),
+            "overall_definition": (
+                "两级层次化加权几何平均：一级按计算/控制/访存三赛道分别计算等权几何平均得分 S_k（访存赛道含 lat=0 片上 SRAM 与 lat=N 片外延迟双子项几何合成）；"
+                "二级按三赛道等权 (1/3, 1/3, 1/3) 求加权几何平均 S_overall = (S_compute * S_control * S_memory)^(1/3)，严格满足基线无关性与题数无关性，且对偏科核具温和木桶惩罚"
+            ),
+            "compliance_definition": "L1 核心功能合规组回归 0/1 准入硬门禁（CERTIFIED=零缺陷正式上榜；DISQUALIFIED=含功能或访存延迟失败，不占正式名次、不参与帕累托前沿），不再混入综合性能分权重",
+            "code_density_definition": "代码密度分 100 * geomean(base_text_bytes / core_text_bytes) 彻底剥离性能总分，仅作独立诊断参考列展示",
+            "e2e_ref_definition": "端到端综合应用参考组 (e2e_ref) 仅输出聚合参考分用于交叉校验三赛道排名，不参与主榜加权",
+            "coremark_disclaimer": "CoreMark/MHz 为统一 MMIO 计时下的周期级仿真估算值（标准榜统一 -O2 1 轮，极限榜可选 -Os/-O3，未达 EEMBC ≥10s 官方申报时长要求），单列参考且不参与主榜加权",
         },
     }
 
     def _compute_leaderboard_subset(
         sub_indices: list[int],
-    ) -> tuple[list[dict], str, int, int, str]:
+    ) -> tuple[list[dict], str, int, int, str, dict[str, list[dict]], int]:
         """针对给定参评核子集（全榜或单赛道）：
-        1) 性能分 (perf_score) 与四赛道分 (perf_track_scores) 严格基于原始性能基准组共同 PASS 交集几何平均计算；
-        2) 代码密度分 (code_density_score) 基于原始 .text 体积在脱敏裁剪前计算，确保 10% 权重不失真；
-        3) 功能组 (isa + custom) 专责合规认证资格（CERTIFIED 获正式名次，DISQUALIFIED 标为未认证参考并保留性能数据）。
+        1) 一级赛道分 S_k 与二级两级加权几何平均总分 S_overall 严格基于原始性能基准组计算（不混入合规 25% 或代码密度 10%）；
+        2) 访存赛道若存在双存储延迟采集，按 S_memory = sqrt(S_ideal * S_delayed) 合成并透出双子项与降速比；
+        3) 代码密度分基于原始 .text 体积独立计算仅作诊断展示；功能组专责 0/1 认证准入门禁；
+        4) 自动计算三赛道独立分榜、单项冠军徽章、Min-Track/均衡度、⭐ 帕累托最优前沿与架构定位标签。
         """
         sub_cfgs = [cfgs[i] for i in sub_indices]
         sub_res_list = [raw_all_res[i] for i in sub_indices]
@@ -2716,10 +3121,31 @@ def build_comparison_report(
 
         perf_basis = "perf_bench" if sub_perf_common else "all_common_fallback"
         sub_has_hidden = any(sub_maps[0][n].visibility == VIS_HIDDEN for n in raw_order)
-        track_scores_map, track_details_map = _compute_perf_track_metrics(sub_cfgs, sub_maps, raw_order, cert_map)
+        (
+            track_scores_map,
+            track_details_map,
+            track_raw_scores_map,
+            track_raw_ratios_map,
+            sub_mem_delay,
+        ) = _compute_perf_track_metrics(sub_cfgs, sub_maps, raw_order, cert_map)
+
+        active_scoring_tracks = [
+            tk for tk in SCORING_PERF_TRACKS
+            if (track_details_map[sub_base.name].get(tk) or {}).get("total", 0) > 0
+        ]
+        active_track_weights = (
+            {tk: 1.0 / len(active_scoring_tracks) for tk in active_scoring_tracks}
+            if active_scoring_tracks
+            else {}
+        )
+        display_track_weights = (
+            {tk: round(w, 6) for tk, w in active_track_weights.items()}
+            if active_track_weights
+            else None
+        )
 
         def _compute_vis_split(vis_kind: str) -> dict[str, dict]:
-            """计算公开集 (public) 或隐藏集 (hidden) 各自的独立得分与通过率，用于排行榜双维展示。"""
+            """计算公开集 (public) 或隐藏集 (hidden) 各自的独立得分与通过率，采用纯门禁/纯两级几何平均口径。"""
             v_order = [n for n in raw_order if sub_maps[0][n].visibility == vis_kind]
             if not v_order:
                 return {
@@ -2761,6 +3187,16 @@ def build_comparison_report(
                         r0, r1 = v_pbase_map[n], sub_maps[i][n]
                         if r0.status == ST_PASS and r1.status == ST_PASS and r0.cycles and r1.cycles:
                             v_perf_ratios[cname].append(r1.cycles / r0.cycles)
+
+            # 若该可见性子集存在结构化正交赛道（典型如隐藏性能集），直接采用两级加权几何平均
+            v_trk_scores, v_trk_details, v_trk_raw, _, _ = _compute_perf_track_metrics(
+                sub_cfgs, sub_maps, v_order, cert_map
+            )
+            v_active_tracks = [
+                tk for tk in SCORING_PERF_TRACKS
+                if (v_trk_details[sub_base.name].get(tk) or {}).get("total", 0) > 0
+            ]
+
             out_map: dict[str, dict] = {}
             for i, (c, m) in enumerate(zip(sub_cfgs, sub_maps)):
                 cname = c.name
@@ -2782,7 +3218,14 @@ def build_comparison_report(
                     1 for n in v_perf_order if m[n].status in (ST_SKIP, ST_SKIP_GATED)
                 )
                 v_ps: float | None = None
-                if v_perf_common and i in v_perf_active:
+                if v_active_tracks:
+                    v_vals = [v_trk_raw[cname].get(tk) for tk in v_active_tracks]
+                    if all(x is not None and x > 0.0 for x in v_vals):
+                        vw = 1.0 / len(v_active_tracks)
+                        v_ps = round(math.exp(sum(vw * math.log(float(x)) for x in v_vals)), 1)
+                    elif v_perf_denom > 0:
+                        v_ps = 0.0
+                elif v_perf_common and i in v_perf_active:
                     v_gm = 1.0 if cname == v_pbase_cfg.name else _geomean(v_perf_ratios[cname])
                     if v_gm and v_gm > 0:
                         raw_ps = 100.0 / v_gm
@@ -2790,25 +3233,8 @@ def build_comparison_report(
                             raw_ps *= v_perf_pass / v_perf_denom
                         v_ps = round(raw_ps, 1)
                 elif v_perf_denom > 0 and v_perf_pass == 0:
-                    # 隐藏/公开性能组存在必测项但该核全数失败时，性能分与密度分归零，防止跳过性能分反拿高分
                     v_ps = 0.0
-                v_txt_r = [
-                    v_pbase_map[n].text_bytes / m[n].text_bytes
-                    for n in v_perf_order
-                    if v_pbase_map[n].status == ST_PASS and m[n].status == ST_PASS
-                    and v_pbase_map[n].text_bytes and m[n].text_bytes
-                ]
-                v_txt_gm = _geomean(v_txt_r)
-                if v_perf_denom > 0 and v_perf_pass == 0:
-                    v_dens = 0.0
-                else:
-                    v_dens = round(100.0 * v_txt_gm, 1) if v_txt_gm else 100.0
-                if v_ps is not None and v_comp is not None:
-                    v_score = round(0.65 * v_ps + 0.25 * v_comp + 0.10 * v_dens, 1)
-                elif v_ps is not None:
-                    v_score = v_ps
-                else:
-                    v_score = v_comp
+                v_score = v_ps if v_ps is not None else v_comp
                 out_map[cname] = {
                     "total": len(v_order),
                     "pass": v_pass,
@@ -2835,35 +3261,38 @@ def build_comparison_report(
             compat_rate = c_pass / compat_denom
             full_rate = c_pass / max(1, len(res))
 
-            # 若包含功能组，合规分严格按功能组兼容正确率计分；无功能组时按全集兼容正确率
+            # 若包含功能组，合规分严格按功能组兼容正确率展示（纯 0/1 门禁，不再混入性能总分）
             if cert["func_compat_rate_pct"] is not None:
                 compliance_score = cert["func_compat_rate_pct"]
             else:
                 compliance_score = round(100.0 * compat_rate, 1)
 
-            gm_all = (
+            gm_all_raw = (
                 (1.0 if sub_common else None)
                 if cn == sub_base.name
-                else (round(g, 3) if (g := _geomean(sub_ratios[cn])) else None)
+                else _geomean(sub_ratios[cn])
             )
+            gm_all = round(gm_all_raw, 3) if gm_all_raw is not None else None
             if perf_basis == "perf_bench":
                 if idx in perf_active:
-                    gm_perf = (
+                    gm_perf_raw = (
                         (1.0 if sub_perf_common else None)
                         if cn == perf_base_cfg.name
-                        else (round(g, 3) if (g := _geomean(sub_perf_ratios[cn])) else None)
+                        else _geomean(sub_perf_ratios[cn])
                     )
                 else:
-                    gm_perf = None
-                active_gm = gm_perf
+                    gm_perf_raw = None
+                gm_perf = round(gm_perf_raw, 3) if gm_perf_raw is not None else None
+                active_gm_raw = gm_perf_raw
                 active_cpi = (
                     round(sum(sub_perf_cpis[cn]) / len(sub_perf_cpis[cn]), 3)
                     if sub_perf_cpis[cn]
                     else (round(sum(sub_cpis[cn]) / len(sub_cpis[cn]), 3) if sub_cpis[cn] else avg_cpi[cn])
                 )
             else:
+                gm_perf_raw = None
                 gm_perf = None
-                active_gm = gm_all
+                active_gm_raw = gm_all_raw
                 active_cpi = (
                     round(sum(sub_cpis[cn]) / len(sub_cpis[cn]), 3)
                     if sub_cpis[cn]
@@ -2871,13 +3300,58 @@ def build_comparison_report(
                 )
 
             perf_denom = cert["perf_total"] - cert["perf_skip"] - cert["perf_gated"]
-            if active_gm and active_gm > 0:
-                raw_perf_score = 100.0 / active_gm
+            if active_gm_raw and active_gm_raw > 0:
+                raw_flat_perf_score = 100.0 / active_gm_raw
                 if perf_basis == "perf_bench" and perf_denom > 0 and cert["perf_pass"] < perf_denom:
-                    raw_perf_score *= cert["perf_pass"] / perf_denom
-                perf_score = round(raw_perf_score, 1)
+                    raw_flat_perf_score *= cert["perf_pass"] / perf_denom
             else:
-                perf_score = 0.0
+                raw_flat_perf_score = 0.0
+
+            # 二级层次化加权几何平均 (Hierarchical Weighted Geometric Mean)
+            missing_tracks: list[str] = []
+            if active_scoring_tracks:
+                raw_trk_vals: list[float] = []
+                raw_trk_rats: list[float] = []
+                all_tracks_full_pass = True
+                for tk in active_scoring_tracks:
+                    td = track_details_map[cn][tk]
+                    rs = track_raw_scores_map[cn].get(tk)
+                    rr = track_raw_ratios_map[cn].get(tk)
+                    tk_denom = td["total"] - td["skip"] - td["gated"]
+                    if (
+                        td["fail"] > 0
+                        or td["gated"] > 0
+                        or td.get("delayed_fail", 0) > 0
+                        or (tk_denom > 0 and td["pass"] < tk_denom)
+                    ):
+                        all_tracks_full_pass = False
+                    if rs is None or rs <= 0.0:
+                        missing_tracks.append(tk)
+                    else:
+                        raw_trk_vals.append(float(rs))
+                    if rr is not None and rr > 0.0:
+                        raw_trk_rats.append(float(rr))
+                if not missing_tracks and len(raw_trk_vals) == len(active_scoring_tracks):
+                    w_eq = 1.0 / len(active_scoring_tracks)
+                    raw_overall = math.exp(sum(w_eq * math.log(v) for v in raw_trk_vals))
+                    if len(raw_trk_rats) == len(active_scoring_tracks):
+                        hier_ratio_raw: float | None = math.exp(sum(w_eq * math.log(v) for v in raw_trk_rats))
+                    else:
+                        hier_ratio_raw = (100.0 / raw_overall) if raw_overall > 0 else None
+                    scoring_complete = all_tracks_full_pass and raw_overall > 0.0
+                else:
+                    raw_overall = 0.0
+                    hier_ratio_raw = None
+                    scoring_complete = False
+            else:
+                raw_overall = raw_flat_perf_score
+                hier_ratio_raw = active_gm_raw
+                scoring_complete = (raw_overall > 0.0 and c_fail == 0)
+
+            overall_perf_score = round(raw_overall, 6)
+            perf_score = round(raw_overall, 1)
+            composite = round(raw_overall, 1)
+            active_gm = round(hier_ratio_raw, 3) if hier_ratio_raw is not None else None
 
             txt_ratios = []
             for bn in bench_names:
@@ -2894,7 +3368,6 @@ def build_comparison_report(
 
             cm2 = coremark_agg.get(cn, {}).get("coremark_o2")
             cm3 = coremark_agg.get(cn, {}).get("coremark_o3")
-            composite = round(0.65 * perf_score + 0.25 * compliance_score + 0.10 * code_density_score, 1)
 
             entries.append({
                 "rank": None,
@@ -2928,8 +3401,14 @@ def build_comparison_report(
                 "perf_total_count": cert["perf_total"],
                 "perf_common_count": len(sub_perf_common),
                 "perf_basis": perf_basis,
+                "scoring_version": SCORING_VERSION,
+                "track_weights": display_track_weights,
+                "scoring_complete": scoring_complete,
+                "missing_scoring_tracks": missing_tracks,
+                "overall_perf_score": overall_perf_score,
                 "composite_score": composite,
                 "perf_score": perf_score,
+                "flat_perf_score": round(raw_flat_perf_score, 1),
                 "perf_track_scores": track_scores_map[cn],
                 "perf_track_details": track_details_map[cn],
                 "compliance_score": compliance_score,
@@ -2962,13 +3441,16 @@ def build_comparison_report(
                 "ppa": c.ppa or None,
             })
 
-        # 双轨排序：正式认证核（CERTIFIED/UNVERIFIED）获正式名次，未过功能门禁核（DISQUALIFIED）排在下方不占正式名次
+        track_rankings = _compute_pareto_and_track_profiles(entries, active_scoring_tracks, track_raw_scores_map)
+
+        # 双轨排序：正式认证核（CERTIFIED/UNVERIFIED）按两级几何总分获正式名次，未过门禁核排下方不占正式名次
         entries.sort(
             key=lambda x: (
                 0 if x["eligible_for_rank"] else 1,
-                -x["composite_score"],
+                -x["overall_perf_score"],
                 -x["perf_score"],
                 x["fail_count"],
+                x["core"],
             )
         )
         rank_seq = 0
@@ -2978,12 +3460,27 @@ def build_comparison_report(
                 entry["rank"] = rank_seq
             else:
                 entry["rank"] = None
-        return entries, perf_base_cfg.name if perf_basis == "perf_bench" else sub_base.name, len(sub_common), len(sub_perf_common), perf_basis
+        return (
+            entries,
+            perf_base_cfg.name if perf_basis == "perf_bench" else sub_base.name,
+            len(sub_common),
+            len(sub_perf_common),
+            perf_basis,
+            track_rankings,
+            sub_mem_delay,
+        )
 
     # --- 综合排行榜与双榜（基础标准榜 + 性能极限榜）+ 按 ISA 赛道分榜 ---
-    leaderboard, open_base_name, open_all_common_cnt, open_perf_common_cnt, open_perf_basis = _compute_leaderboard_subset(
-        list(range(len(cfgs)))
-    )
+    (
+        leaderboard,
+        open_base_name,
+        open_all_common_cnt,
+        open_perf_common_cnt,
+        open_perf_basis,
+        open_track_rankings,
+        open_mem_delay,
+    ) = _compute_leaderboard_subset(list(range(len(cfgs))))
+    fairness_contract["memory_delay_cycles"] = open_mem_delay
 
     # 基础标准榜：严格按 RV32I / RV32IM / RV32IMC 三类 ISA 分榜归类，统一 -O2 + 外置 MMIO 计时 + L1 功能门禁
     std_indices = [i for i, c in enumerate(cfgs) if c.role == "standard" and ("I" in c.isa_extensions)]
@@ -2991,16 +3488,24 @@ def build_comparison_report(
         std_indices = [i for i, c in enumerate(cfgs) if c.role == "standard"]
     if not std_indices:
         std_indices = list(range(len(cfgs)))
-    std_lb, std_base_name, std_common_cnt, std_perf_common_cnt, std_perf_basis = _compute_leaderboard_subset(std_indices)
+    (
+        std_lb,
+        std_base_name,
+        std_common_cnt,
+        std_perf_common_cnt,
+        std_perf_basis,
+        std_track_rankings,
+        _,
+    ) = _compute_leaderboard_subset(std_indices)
 
     std_sub_boards: dict[str, dict] = {}
     for cls in STANDARD_ISA_CLASSES:
         cls_meta = STANDARD_ISA_CLASS_META[cls]
         cls_indices = [i for i in std_indices if cfgs[i].standard_isa_class == cls]
         if cls_indices:
-            c_lb, c_base, c_common, c_perf_cnt, c_perf_basis = _compute_leaderboard_subset(cls_indices)
+            c_lb, c_base, c_common, c_perf_cnt, c_perf_basis, c_trk_ranks, _ = _compute_leaderboard_subset(cls_indices)
         else:
-            c_lb, c_base, c_common, c_perf_cnt, c_perf_basis = [], None, 0, 0, "perf_bench"
+            c_lb, c_base, c_common, c_perf_cnt, c_perf_basis, c_trk_ranks = [], None, 0, 0, "perf_bench", {}
         std_sub_boards[cls] = {
             "isa_class": cls,
             "label": cls_meta["label"],
@@ -3015,6 +3520,7 @@ def build_comparison_report(
             "perf_common_count": c_perf_cnt,
             "perf_total_count": len(bench_names),
             "perf_basis": c_perf_basis,
+            "track_rankings": c_trk_ranks,
             "leaderboard": c_lb,
         }
 
@@ -3022,16 +3528,19 @@ def build_comparison_report(
         "standard": {
             "id": "standard",
             "title": "标准榜（RV32I / RV32IM / RV32IMC 三类分榜）",
-            "subtitle": "正式参评核按 ISA 扩展自动纳入 RV32I / RV32IM / RV32IMC 三大独立标准分榜 · 统一 -O2 编译 · 统一 MMIO 计时 · L1 功能门禁",
+            "subtitle": "正式参评核按 ISA 扩展自动纳入 RV32I / RV32IM / RV32IMC 三大独立标准分榜 · 统一 -O2 编译 · 统一 MMIO 计时 · L1 纯准入门禁 · 三赛道两级几何平均",
             "standard_isa": "RV32I / RV32IM / RV32IMC",
             "compiler_policy": "uniform_O2",
             "timing_source": "mmio_timer",
+            "scoring_version": SCORING_VERSION,
+            "memory_delay_cycles": open_mem_delay,
             "baseline": std_base_name,
             "cores": [cfgs[i].name for i in std_indices],
             "common_pass_count": std_common_cnt,
             "perf_common_count": std_perf_common_cnt,
             "perf_total_count": len(bench_names),
             "perf_basis": std_perf_basis,
+            "track_rankings": std_track_rankings,
             "leaderboard": std_lb,
             "sub_boards": std_sub_boards,
         },
@@ -3041,12 +3550,15 @@ def build_comparison_report(
             "subtitle": "全开放探索榜 · 允许不同编译优化方式（如 -O3/-Os/自定参数）、跨 ISA 扩展、Cache 与消融变体展示性能上限",
             "compiler_policy": "multi_opt_allowed",
             "timing_source": "mmio_timer",
+            "scoring_version": SCORING_VERSION,
+            "memory_delay_cycles": open_mem_delay,
             "baseline": open_base_name,
             "cores": core_names,
             "common_pass_count": open_all_common_cnt,
             "perf_common_count": open_perf_common_cnt,
             "perf_total_count": len(bench_names),
             "perf_basis": open_perf_basis,
+            "track_rankings": open_track_rankings,
             "leaderboard": leaderboard,
         },
     }
@@ -3056,7 +3568,7 @@ def build_comparison_report(
         track_buckets.setdefault(c.isa_track, []).append(i)
     track_leaderboards: dict[str, dict] = {}
     for trk, idxs in track_buckets.items():
-        sub_lb, sub_base_name, sub_common_cnt, sub_perf_cnt, sub_perf_basis = _compute_leaderboard_subset(idxs)
+        sub_lb, sub_base_name, sub_common_cnt, sub_perf_cnt, sub_perf_basis, sub_trk_ranks, _ = _compute_leaderboard_subset(idxs)
         track_leaderboards[trk] = {
             "track": trk,
             "kind": "profile",
@@ -3066,6 +3578,7 @@ def build_comparison_report(
             "perf_common_count": sub_perf_cnt,
             "perf_total_count": len(bench_names),
             "perf_basis": sub_perf_basis,
+            "track_rankings": sub_trk_ranks,
             "leaderboard": sub_lb,
         }
 
@@ -3132,7 +3645,18 @@ def build_comparison_report(
             rank_cell = "⚠️ 参考"
 
         perf_cell = f"{lb['perf_score']:.1f}" if lb["cycle_ratio_all_common"] is not None else "-"
-        comp_score_cell = f"**{lb['composite_score']:.1f}**" if lb["eligible_for_rank"] else f"*{lb['composite_score']:.1f}*"
+        pareto_tag = " ⭐帕累托" if lb.get("pareto_optimal") else ""
+        badges_s = " ".join(f"{b['icon']}{b['label']}" for b in (lb.get("track_badges") or []))
+        badges_tail = f" · {badges_s}" if badges_s else ""
+        min_tk = lb.get("min_track_name")
+        min_sc = lb.get("min_track_score")
+        bal_r = lb.get("balance_ratio")
+        min_cell = (
+            f"{min_sc:.1f} (`{min_tk}` · 均衡 {bal_r:.2f})"
+            if (min_sc is not None and min_tk and bal_r is not None)
+            else "-"
+        )
+        comp_score_cell = f"**{lb['composite_score']:.1f}**{pareto_tag}" if lb["eligible_for_rank"] else f"*{lb['composite_score']:.1f}*"
         cache_cell = lb.get("cache_label") or "无 Cache"
         vis_cells = ""
         if has_hidden_any:
@@ -3143,8 +3667,8 @@ def build_comparison_report(
                 f" {hid_sc} (`{lb.get('hidden_pass_count', 0)}/{lb.get('hidden_total_count', 0)}`) |"
             )
         return (
-            f"| {rank_cell} | `{lb['core']}` ({lb['display_name']}) | **`{lb['isa_profile']}`** | {cache_cell} | {comp_score_cell} |{vis_cells} "
-            f"{perf_cell} | {ratio_s} | {cpi_s} | "
+            f"| {rank_cell} | `{lb['core']}` ({lb['display_name']}){badges_tail} | **`{lb['isa_profile']}`** | {cache_cell} | {comp_score_cell} |{vis_cells} "
+            f"{perf_cell} | {min_cell} | {ratio_s} | {cpi_s} | "
             f"{cm_s} | {comp_cell} | "
             f"{lb['code_density_score']:.1f} | {flag} |"
         )
@@ -3183,25 +3707,29 @@ def build_comparison_report(
         if has_cm3
         else "表中 `CoreMark/MHz` 为统一 MMIO 计时与统一 `-O2`（1 轮）周期级仿真估算值（未达 EEMBC ≥10s 官方申报时长要求），仅作同平台横向参考，**非官方可申报成绩**。"
     )
+    mem_delay_note = (
+        f"访存赛道采用双延迟口径（`lat=0` 片上 SRAM + `lat={open_mem_delay}` 片外延迟等权几何合成 `sqrt(S_ideal * S_delayed)`）"
+        if open_mem_delay > 0
+        else "访存赛道当前仅含单延迟口径 (`lat=0`)"
+    )
     lines.extend([
-        f"- 公平性自动核验：内存映射 6 项全核一致 = **{'✅ PASS' if mmap_consistent else '⚠️ MISMATCH'}** · 性能基准共同 PASS = **{open_perf_common_cnt}/{len(bench_names)} 项**（全体共同 PASS **{len(all_common_names)}/{len(raw_order)} 项**）{same_isa_summary}。",
-        f"- **评分口径与满分/标杆说明**：① **功能合规分**（**满分 `100.0 / 100`**，L1 门禁 `RV32I=18项` / `RV32IM·IMC=27项`，每个兼容功能用例 **满分 `1/1`**，全部通过才获 `✅ 正式上榜`）；② **同频速度分**（**参考标杆 `{base_cfg.name} = 100.0 分`**，无硬上限，仅基于性能基准组 `bench` 共同 PASS 交集几何平均计算，超过 `100.0` 即超越基线核）；③ **代码密度分**（**参考标杆 `{base_cfg.name} = 100.0 分`**）；④ **综合分** = `65% × 速度分 + 25% × 合规分 + 10% × 代码密度分`（基线标杆 `100.0`）。",
-        "- **功能合规认证与性能打分分离**：L1 功能组（`isa + custom`）专责认证资格——100% 兼容通过授予正式名次（`CERTIFIED`），含功能失败核标为 **⚠️ 未过功能门禁·仅性能参考**（`DISQUALIFIED`，不占正式名次但完整保留实测性能数据）。",
+        f"- 公平性自动核验：内存映射 6 项全核一致 = **{'✅ PASS' if mmap_consistent else '⚠️ MISMATCH'}** · 性能基准共同 PASS = **{open_perf_common_cnt}/{len(bench_names)} 项**（全体共同 PASS **{len(all_common_names)}/{len(raw_order)} 项**）{same_isa_summary} · {mem_delay_note}。",
+        f"- **公平打分口径 (`{SCORING_VERSION}`)**：① **功能合规回归 0/1 准入硬门禁**（L1 合规零缺陷获 `✅ CERTIFIED` 正式名次，不再占总分权重）；② **两级层次化加权几何平均总分**（一级按计算/控制/访存正交三赛道内求几何平均，二级按三赛道等权 `1/3 : 1/3 : 1/3` 求加权几何平均 `S_overall = (S_compute · S_control · S_memory)^(1/3)`，严格满足基线无关性与题数无关性，并对偏科核自带温和木桶惩罚）；③ **代码密度分与端到端参考组 (`e2e_ref`)** 独立列示诊断，不参与主榜速度排名；④ 同步输出 **⭐ 帕累托最优前沿**、三赛道单项冠军徽章与 `Min-Track` 短板画像。",
         f"- CoreMark 声明：{cm_policy_note}",
         "",
     ])
 
     cm_col_hdr = "CoreMark (`-O2` / `-O3`, 仿真估算*)" if has_cm3 else "CoreMark (`-O2`, 仿真估算*)"
-    vis_hdr = " 公开分 | 🔒 隐藏分 |" if has_hidden_any else ""
+    vis_hdr = " 公开门禁 | 🔒 隐藏总分 |" if has_hidden_any else ""
     vis_align = " ---: | ---: |" if has_hidden_any else ""
     lb_hdr = [
-        f"| 排名 | 处理器核 | ISA Profile | Cache 结构 | 综合分 |{vis_hdr} 同频速度分 | 周期比 (越低越快) | 均值 CPI | {cm_col_hdr} | 合规分 (兼容通过 · 覆盖率) | 代码密度分 | 状态标注 |",
-        f"| :---: | :--- | :---: | :---: | ---: |{vis_align} ---: | ---: | ---: | :---: | :---: | ---: | :--- |",
+        f"| 排名 | 处理器核（含单项冠军） | ISA Profile | Cache 结构 | 性能总分 (两级几何) |{vis_hdr} 同频速度分 | Min-Track / 均衡度 | 周期比 (越低越快) | 均值 CPI | {cm_col_hdr} | L1 门禁合规 (独立) | 代码密度 (独立) | 状态标注 |",
+        f"| :---: | :--- | :---: | :---: | ---: |{vis_align} ---: | :---: | ---: | ---: | :---: | :---: | ---: | :--- |",
     ]
 
     if has_mixed_ablation:
         lines.extend([
-            f"## 🏆 正式打榜核综合排行榜（标准榜 · 统一 -O2，共同 PASS **{std_common_cnt}/{len(raw_order)}**；权重 65% 速度 + 25% 合规 + 10% 代码密度）",
+            f"## 🏆 正式打榜核综合排行榜（标准榜 · 统一 -O2，共同 PASS **{std_common_cnt}/{len(raw_order)}**；三赛道等权两级几何平均 + 合规纯门禁）",
             "",
             *lb_hdr,
         ])
@@ -3210,21 +3738,21 @@ def build_comparison_report(
 
         ablation_set = {c.name for c in cfgs if c.role == "ablation"} | {base_cfg.name}
         ablation_indices = [i for i, c in enumerate(cfgs) if c.name in ablation_set]
-        ab_lb, _, ab_common_cnt, ab_perf_cnt, _ = _compute_leaderboard_subset(ablation_indices)
+        ab_lb, _, ab_common_cnt, ab_perf_cnt, _, _, _ = _compute_leaderboard_subset(ablation_indices)
         lines.extend([
             "",
             f"## 🔬 同核扩展消融对照表（`role=ablation` 不参与正式核总排名 · 性能交集 **{ab_perf_cnt}/{len(bench_names)}** · 全体交集 **{ab_common_cnt}/{len(raw_order)}**）",
             "",
-            f"| 角色 | 处理器核 | ISA Profile | Cache 结构 | 综合分 | 同频速度分 | 周期比 (越低越快) | 均值 CPI | {cm_col_hdr} | 合规分 (兼容通过 · 覆盖率) | 代码密度分 | 状态标注 |",
-            "| :---: | :--- | :---: | :---: | ---: | ---: | ---: | ---: | :---: | :---: | ---: | :--- |",
+            f"| 角色 | 处理器核（含单项冠军） | ISA Profile | Cache 结构 | 性能总分 (两级几何) |{vis_hdr} 同频速度分 | Min-Track / 均衡度 | 周期比 (越低越快) | 均值 CPI | {cm_col_hdr} | L1 门禁合规 (独立) | 代码密度 (独立) | 状态标注 |",
+            f"| :---: | :--- | :---: | :---: | ---: |{vis_align} ---: | :---: | ---: | ---: | :---: | :---: | ---: | :--- |",
         ])
         for lb in ab_lb:
             lines.append(_format_lb_row(lb, show_rank=(lb["role"] == "standard")))
     else:
         board_title = (
-            "## 🔬 同核扩展消融对照榜（默认均衡权重：65% 同频速度 + 25% 功能合规 + 10% 代码密度）"
+            "## 🔬 同核扩展消融对照榜（两级层次化加权几何平均 · 三赛道等权 + L1 纯门禁）"
             if has_ablation
-            else "## 🏆 综合排行榜（标准榜 · 统一 -O2，默认均衡权重：65% 同频速度 + 25% 功能合规 + 10% 代码密度）"
+            else "## 🏆 综合排行榜（标准榜 · 统一 -O2 · 两级层次化加权几何平均 + L1 纯门禁 + 帕累托前沿）"
         )
         lines.extend([board_title, "", *lb_hdr])
         for lb in leaderboard:
@@ -3284,22 +3812,42 @@ def build_comparison_report(
     if has_any_track:
         lines.extend([
             "",
-            f"## 📊 四赛道性能聚合得分（基线 `{open_base_name}` = `100.0` · 对外仅公开赛道聚合，不暴露隐藏单题明细）",
+            f"## 📊 正交三赛道与端到端参考组聚合得分（基线 `{open_base_name}` = `100.0` · 对外仅公开赛道聚合，不暴露隐藏单题明细）",
             "",
-            "| 性能赛道 | 题目数 | " + " | ".join(f"`{c.name}` 得分 / 周期比 (通过)" for c in cfgs) + " |",
-            "| :--- | ---: | " + " | ".join("---:" for _ in cfgs) + " |",
+            "| 性能赛道 | 计权角色 | 题目数 | " + " | ".join(f"`{c.name}` 得分 / 周期比 (通过)" for c in cfgs) + " |",
+            "| :--- | :---: | ---: | " + " | ".join("---:" for _ in cfgs) + " |",
         ])
         for tk in PERF_TRACK_ORDER:
             t_tot = (lb_by_name_md[cfgs[0].name].get("perf_track_details") or {}).get(tk, {}).get("total", 0)
             if t_tot <= 0:
                 continue
+            role_lbl = "主榜计权 (1/3)" if tk in SCORING_PERF_TRACKS else "独立参考 (不计权)"
             t_cells = []
             for c in cfgs:
                 td = (lb_by_name_md[c.name].get("perf_track_details") or {}).get(tk) or {}
-                sc_s = f"**{td['score']:.1f}**" if td.get("score") is not None else "-"
+                rk_t = (lb_by_name_md[c.name].get("track_ranks") or {}).get(tk)
+                crown = " 👑#1" if rk_t == 1 else ""
+                sc_s = f"**{td['score']:.1f}**{crown}" if td.get("score") is not None else "-"
                 rt_s = f"{td['cycle_ratio']:.2f}x" if td.get("cycle_ratio") is not None else "-"
                 t_cells.append(f"{sc_s} / {rt_s} (`{td.get('pass', 0)}/{td.get('total', t_tot)}`)")
-            lines.append(f"| {PERF_TRACK_LABELS_ZH[tk]} | {t_tot} | " + " | ".join(t_cells) + " |")
+            lines.append(f"| {PERF_TRACK_LABELS_ZH[tk]} | {role_lbl} | {t_tot} | " + " | ".join(t_cells) + " |")
+
+        if open_mem_delay > 0:
+            lines.extend([
+                "",
+                f"### 💾 访存赛道双存储延迟子项明细（`lat=0` 片上 SRAM vs `lat={open_mem_delay}` 片外延迟 · 合成 `sqrt(S_ideal * S_delayed)`）",
+                "",
+                "| 处理器核 | Cache 结构 | 片上零等待 (`lat=0`) | 片外延迟 (`lat=" + str(open_mem_delay) + "`) | 访存合成得分 | 片外降速敏感度 (`delayed/ideal`) |",
+                "| :--- | :---: | ---: | ---: | ---: | ---: |",
+            ])
+            for c in cfgs:
+                e_c = lb_by_name_md[c.name]
+                md_mem = (e_c.get("perf_track_details") or {}).get("memory") or {}
+                id_s = f"{md_mem['ideal_score']:.1f}" if md_mem.get("ideal_score") is not None else "-"
+                dl_s = f"{md_mem['delayed_score']:.1f}" if md_mem.get("delayed_score") is not None else "-"
+                sy_s = f"**{md_mem['score']:.1f}**" if md_mem.get("score") is not None else "-"
+                sd_s = f"{md_mem['slowdown_ratio']:.2f}x" if md_mem.get("slowdown_ratio") is not None else "-"
+                lines.append(f"| `{c.name}` | {e_c.get('cache_label', '无 Cache')} | {id_s} | {dl_s} | {sy_s} | {sd_s} |")
 
     lines.extend([
         "",
@@ -3365,7 +3913,7 @@ def build_comparison_report(
             )
 
     sec3_title = (
-        "## 三、公开程序逐项对比明细（隐藏性能集已按四赛道聚合，默认不输出单题明细）"
+        "## 三、公开程序逐项对比明细（隐藏性能集已按正交三赛道与端到端参考组聚合，默认不输出单题明细）"
         if (has_hidden_any and not include_hidden_rows)
         else "## 三、全量逐程序对比明细（含单项得分与满分/标杆参考）"
     )
@@ -3441,6 +3989,9 @@ def build_comparison_report(
         "perf_common_pass_count": open_perf_common_cnt,
         "perf_total_count": len(bench_names),
         "perf_basis": open_perf_basis,
+        "scoring_version": SCORING_VERSION,
+        "memory_delay_cycles": open_mem_delay,
+        "track_rankings": open_track_rankings,
         "certifications": cert_map,
         "has_hidden": has_hidden_any,
         "hidden_rows_omitted": bool(has_hidden_any and not include_hidden_rows),
@@ -3490,6 +4041,10 @@ def _deserialize_result(raw: dict) -> TestResult:
         visibility=str(raw.get("visibility") or VIS_PUBLIC),
         benchmark_tier=str(raw.get("benchmark_tier") or TIER_SHORTENED),
         perf_track=str(raw_track) if raw_track in VALID_PERF_TRACKS else None,
+        delayed_cycles=raw.get("delayed_cycles"),
+        delayed_status=raw.get("delayed_status"),
+        delayed_bus_wait_cycles=raw.get("delayed_bus_wait_cycles"),
+        memory_delay_cycles=raw.get("memory_delay_cycles"),
     )
 
 
@@ -3567,11 +4122,14 @@ def print_terminal_comparison(
     print("  |  ".join(summary_bits))
 
     if cmp_json and cmp_json.get("leaderboard"):
-        print("\n--- 双轨排行榜摘要（功能合规认证 vs 严格性能组打分） ---")
+        md_cyc = cmp_json.get("memory_delay_cycles") or 0
+        md_note = f" | 访存双延迟 lat=0+{md_cyc}" if md_cyc > 0 else ""
+        print(f"\n--- 公平排行榜摘要（两级加权几何平均 + L1 纯门禁 + 帕累托前沿{md_note}） ---")
         for lb in cmp_json["leaderboard"]:
             rk = f"#{lb['rank']}" if lb["rank"] is not None else "[参考]"
             rat = f"{lb['cycle_ratio_all_common']:.2f}x" if lb["cycle_ratio_all_common"] is not None else "-"
-            ps = f"{lb['perf_score']:.1f}" if lb["cycle_ratio_all_common"] is not None else "-"
+            ov = lb.get("overall_perf_score")
+            ps = f"{ov:.1f}" if ov is not None else (f"{lb['perf_score']:.1f}" if lb["cycle_ratio_all_common"] is not None else "-")
             func_bad = lb.get("failed_func_tests") or []
             perf_bad = lb.get("failed_perf_tests") or []
             if lb["certification"] == CERT_CERTIFIED:
@@ -3584,6 +4142,12 @@ def print_terminal_comparison(
                 tag = f"DISQUALIFIED(未过功能门禁: {','.join(func_bad)})"
             else:
                 tag = f"DISQUALIFIED(性能项失败: {','.join(perf_bad)})"
+            pareto_s = " ★Pareto" if lb.get("pareto_optimal") else ""
+            min_s = (
+                f" Min={lb['min_track_score']:.1f}({lb['min_track_name']})"
+                if (lb.get("min_track_score") is not None and lb.get("min_track_name"))
+                else ""
+            )
             vis_extra = ""
             if cmp_json.get("has_hidden"):
                 pub_s = f"{lb['public_score']:.1f}" if lb.get("public_score") is not None else "-"
@@ -3594,8 +4158,8 @@ def print_terminal_comparison(
                 )
             print(
                 f"  {rk:<6} {lb['core']:<14} [{lb['isa_profile']:<8}]  "
-                f"Composite={lb['composite_score']:>5.1f}{vis_extra}  Perf={ps:>5} ({rat})  "
-                f"Comp={lb['compliance_score']:>5.1f}  | {tag}"
+                f"Overall={ps:>5} ({rat}){pareto_s}{min_s}{vis_extra}  "
+                f"Gate={lb['compliance_score']:>5.1f}  | {tag}"
             )
 
 
@@ -3688,6 +4252,16 @@ def main(argv: list[str] | None = None) -> int:
         type=int,
         default=None,
         help="覆盖 SRAM 额外访存等待周期数（0=默认 1 周期基线，>0 模拟多周期片外存储延迟；自动放大 max_cycles）",
+    )
+    ap.add_argument(
+        "--memory-delay-cycles",
+        type=int,
+        default=None,
+        help=(
+            "访存赛道 (perf_track=memory) 双存储延迟口径的片外附加等待周期数"
+            "（默认在未指定全局 --mem-latency 且含 memory 性能题时启用标准常数 6，"
+            "同时评测 lat=0 片上 SRAM 与 lat=N 片外延迟并合成；传 0 可显式关闭双延迟重跑）"
+        ),
     )
     ap.add_argument(
         "--mem-stall-seed",
@@ -3864,6 +4438,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     for flag, val in (
         ("--mem-latency", args.mem_latency),
+        ("--memory-delay-cycles", args.memory_delay_cycles),
         ("--mem-stall-seed", args.mem_stall_seed),
         ("--mem-stall-max", args.mem_stall_max),
     ):
@@ -4258,6 +4833,7 @@ def main(argv: list[str] | None = None) -> int:
             mem_stall_max=args.mem_stall_max,
             opt_override=args.opt_override,
             sandbox_cfg=sandbox_cfg,
+            memory_delay_cycles=args.memory_delay_cycles,
         )
         print_terminal_summary(
             core_cfg, rerun_res, rerun_wall, gate_info=rerun_gate, include_hidden_rows=args.include_hidden_rows
@@ -4403,6 +4979,7 @@ def main(argv: list[str] | None = None) -> int:
                     mem_stall_max=args.mem_stall_max,
                     opt_override=args.opt_override,
                     sandbox_cfg=sandbox_cfg,
+                    memory_delay_cycles=args.memory_delay_cycles,
                 )
                 print_terminal_summary(
                     core_cfg, results, total_wall, gate_info=gate_info, include_hidden_rows=args.include_hidden_rows
@@ -4450,6 +5027,7 @@ def main(argv: list[str] | None = None) -> int:
                 mem_stall_max=args.mem_stall_max,
                 opt_override=args.opt_override,
                 sandbox_cfg=sandbox_cfg,
+                memory_delay_cycles=args.memory_delay_cycles,
             )
             print_terminal_summary(
                 cfg, res, wall, gate_info=ginfo, include_hidden_rows=args.include_hidden_rows
@@ -4579,6 +5157,7 @@ def main(argv: list[str] | None = None) -> int:
         mem_stall_max=args.mem_stall_max,
         opt_override=args.opt_override,
         sandbox_cfg=sandbox_cfg,
+        memory_delay_cycles=args.memory_delay_cycles,
     )
     print_terminal_summary(
         core_cfg, results, total_wall, gate_info=gate_info, include_hidden_rows=args.include_hidden_rows
