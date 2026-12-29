@@ -109,8 +109,8 @@ class TestHiddenVisibilityAntiCheat(unittest.TestCase):
         md, cmp_json = runner.build_comparison_report([cfg_a, cfg_b], [res_a, res_b])
         self.assertTrue(cmp_json["has_hidden"])
         self.assertTrue(cmp_json["hidden_rows_omitted"])
-        self.assertIn("公开分", md)
-        self.assertIn("隐藏分", md)
+        self.assertIn("公开门禁", md)
+        self.assertIn("隐藏总分", md)
         # 默认对外输出不暴露任何隐藏逐题行（仅留公开行），严禁暴露真实题名或单题代号
         self.assertEqual([r["name"] for r in cmp_json["rows"]], ["rv32ui_add", "coremark_o2"])
         self.assertNotIn("hidden_func_01", md)
@@ -245,9 +245,9 @@ class TestHiddenVisibilityAntiCheat(unittest.TestCase):
         ]
         md, cmp_json = runner.build_comparison_report([cfg_a, cfg_b], [res_a, res_b])
         lb_map = {e["core"]: e for e in cmp_json["leaderboard"]}
-        # 失败了全部隐藏性能项，hidden_perf_score 必须归零，绝不能回退成 100.0
+        # 失败了全部隐藏性能项，hidden_perf_score 与 hidden_score 必须归零（合规回归纯门禁不再送 25 分）
         self.assertEqual(lb_map["picorv32"]["hidden_perf_score"], 0.0)
-        self.assertEqual(lb_map["picorv32"]["hidden_score"], 25.0)
+        self.assertEqual(lb_map["picorv32"]["hidden_score"], 0.0)
         self.assertLess(lb_map["picorv32"]["hidden_score"], lb_map["ibex"]["hidden_score"])
         # 防御性脱敏：compare JSON 与 Markdown 中均严禁出现原始路径与期望值
         dumped = json.dumps(cmp_json, ensure_ascii=False)
@@ -447,15 +447,15 @@ class TestHiddenVisibilityAntiCheat(unittest.TestCase):
             self.assertNotIn("LEAK_INJECTED_GOLDEN_778899", html)
             self.assertNotIn("/private/secret/hid_case_1", html)
             self.assertNotIn("hid_case_1", html)
-            self.assertIn("公开 / 隐藏测试分离与四赛道聚合脱敏", html)
+            self.assertIn("公开 / 隐藏测试分离与正交赛道聚合脱敏", html)
             self.assertIn("tbl-vis-pills", html)
             # 0-CDN 检查
             self.assertNotRegex(html, r'<(script|link)[^>]+https?://')
 
             # PR Scorecard 双维展示与严格禁出隐藏逐题行
             sc_md = format_pr_scorecard.render_scorecard(cmp_dbg, "picorv32")
-            self.assertIn("公开集得分 (`Public`)", sc_md)
-            self.assertIn("🔒 隐藏集得分 (`Hidden`)", sc_md)
+            self.assertIn("公开门禁集 (`Public`)", sc_md)
+            self.assertIn("🔒 隐藏性能集 (`Hidden`)", sc_md)
             self.assertNotIn("hid_case_1", sc_md)
             self.assertNotIn("hidden_func_01", sc_md)
             self.assertNotIn("LEAK_INJECTED_GOLDEN_778899", sc_md)
@@ -772,23 +772,24 @@ class TestHiddenVisibilityAntiCheat(unittest.TestCase):
         self.assertAlmostEqual(lb_map["good_core"]["coremark_o2"], 2.5, places=3)
         self.assertIsNone(lb_map["broken_core"]["coremark_o2"])
 
-        # 3) DISQUALIFIED 故障核绝不坍缩正常核的 27 题共同性能交集，且故障核自身性能分与赛道分均按覆盖率折算惩罚
+        # 3) DISQUALIFIED 故障核绝不坍缩正常核的 27 题共同性能交集；整赛道零通过时两级几何总分归零防刷分
         self.assertEqual(lb_map["good_core"]["perf_common_count"], 27)
         self.assertEqual(lb_map["picorv32"]["perf_common_count"], 27)
         self.assertEqual(lb_map["broken_core"]["certification"], runner.CERT_DISQUALIFIED)
-        self.assertAlmostEqual(lb_map["broken_core"]["perf_score"], round(400.0 / 27.0, 1), places=1)
+        self.assertEqual(lb_map["broken_core"]["perf_score"], 0.0)
+        self.assertEqual(lb_map["broken_core"]["overall_perf_score"], 0.0)
         self.assertAlmostEqual(lb_map["broken_core"]["perf_track_scores"]["compute"], round(400.0 / 12.0, 1), places=1)
         self.assertEqual(lb_map["broken_core"]["perf_track_scores"]["control"], 0.0)
         self.assertEqual(lb_map["broken_core"]["perf_track_scores"]["memory"], 0.0)
         self.assertEqual(lb_map["broken_core"]["perf_track_scores"]["composite"], 0.0)
 
-        # 4) PR Scorecard 正确渲染四赛道汇总表且无隐藏单题明细
+        # 4) PR Scorecard 正确渲染正交赛道汇总表且无隐藏单题明细
         sc_md = format_pr_scorecard.render_scorecard(cmp_json, "good_core")
-        self.assertIn("四赛道性能聚合得分", sc_md)
+        self.assertIn("正交三赛道与端到端参考组聚合得分", sc_md)
         self.assertIn("计算赛道 (`compute`)", sc_md)
         self.assertIn("控制流赛道 (`control`)", sc_md)
         self.assertIn("访存赛道 (`memory`)", sc_md)
-        self.assertIn("综合赛道 (`composite`)", sc_md)
+        self.assertIn("综合赛道 (`composite`", sc_md)
         self.assertNotIn("PR 初审评测成绩单", sc_md)
         self.assertNotIn("hidden_perf_", sc_md)
 

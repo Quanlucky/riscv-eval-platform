@@ -63,7 +63,7 @@ DEFAULT_HISTORY_PATH = REPO_ROOT / "history" / "leaderboard_history.jsonl"
 
 SCHEMA_VERSION = 2
 SUPPORTED_SCHEMA_VERSIONS = (1, 2)
-PERF_TRACK_ORDER = ("compute", "control", "memory", "composite")
+PERF_TRACK_ORDER = ("compute", "control", "memory", "e2e_ref", "composite")
 DEFAULT_CYCLE_THRESHOLD_PCT = 2.0
 
 ST_PASS = "PASS"
@@ -106,12 +106,14 @@ ALLOWED_TEST_METRIC_KEYS = frozenset({
 
 # 趋势图表与 CLI 支持的核心指标定义（同时导出给 report.py 前端下拉菜单）
 TREND_METRICS: list[dict[str, Any]] = [
-    {"key": "composite_score", "label": "综合分", "unit": "分", "higher_is_better": True},
+    {"key": "overall_perf_score", "label": "性能总分 (两级几何)", "unit": "分", "higher_is_better": True},
+    {"key": "composite_score", "label": "总榜得分 (兼容)", "unit": "分", "higher_is_better": True},
     {"key": "perf_score", "label": "同频速度分", "unit": "分", "higher_is_better": True},
     {"key": "track_compute", "label": "计算赛道分", "unit": "分", "higher_is_better": True},
     {"key": "track_control", "label": "控制流赛道分", "unit": "分", "higher_is_better": True},
     {"key": "track_memory", "label": "访存赛道分", "unit": "分", "higher_is_better": True},
-    {"key": "track_composite", "label": "综合赛道分", "unit": "分", "higher_is_better": True},
+    {"key": "track_e2e_ref", "label": "端到端参考组 (e2e_ref)", "unit": "分", "higher_is_better": True},
+    {"key": "track_composite", "label": "综合赛道分 (历史)", "unit": "分", "higher_is_better": True},
     {"key": "compliance_score", "label": "功能合规分", "unit": "分", "higher_is_better": True},
     {"key": "code_density_score", "label": "代码密度分", "unit": "分", "higher_is_better": True},
     {"key": "public_score", "label": "公开集综合分", "unit": "分", "higher_is_better": True},
@@ -899,6 +901,16 @@ def _normalize_compare_snapshot(
             core_yaml_meta=ymeta,
         )
 
+        mem_td = (lb.get("perf_track_details") or {}).get("memory") if isinstance(lb.get("perf_track_details"), dict) else None
+        mem_sub: dict[str, Any] | None = None
+        if isinstance(mem_td, dict) and mem_td.get("dual_latency"):
+            mem_sub = {
+                "delay_cycles": _to_int_or_none(mem_td.get("memory_delay_cycles"), min_val=0),
+                "ideal_score": _to_float_or_none(mem_td.get("ideal_score"), min_val=0.0, digits=2),
+                "delayed_score": _to_float_or_none(mem_td.get("delayed_score"), min_val=0.0, digits=2),
+                "slowdown_ratio": _to_float_or_none(mem_td.get("slowdown_ratio"), exclusive_min=0.0, digits=3),
+            }
+
         core_summaries.append({
             "core": cn,
             "display_name": str(lb.get("display_name") or ymeta.get("display_name") or cn),
@@ -916,8 +928,18 @@ def _normalize_compare_snapshot(
             "eligible_for_rank": eligible,
             "gate_blocked": gate_blocked,
             "composite_score": _to_float_or_none(lb.get("composite_score"), min_val=0.0, digits=2),
+            "overall_perf_score": _to_float_or_none(
+                lb.get("overall_perf_score") if lb.get("overall_perf_score") is not None else lb.get("composite_score"),
+                min_val=0.0,
+                digits=6,
+            ),
             "perf_score": _to_float_or_none(lb.get("perf_score"), min_val=0.0, digits=2),
             "perf_track_scores": _normalize_perf_track_scores(lb.get("perf_track_scores")),
+            "memory_sub_scores": mem_sub,
+            "pareto_optimal": lb.get("pareto_optimal") if isinstance(lb.get("pareto_optimal"), bool) else None,
+            "min_track_score": _to_float_or_none(lb.get("min_track_score"), min_val=0.0, digits=2),
+            "balance_ratio": _to_float_or_none(lb.get("balance_ratio"), min_val=0.0, max_val=1.0, digits=3),
+            "arch_profile_tag": str(lb["arch_profile_tag"]) if lb.get("arch_profile_tag") else None,
             "compliance_score": _to_float_or_none(lb.get("compliance_score"), min_val=0.0, max_val=100.0, digits=2),
             "code_density_score": _to_float_or_none(lb.get("code_density_score"), min_val=0.0, digits=2),
             "cycle_ratio": _to_float_or_none(
@@ -1009,6 +1031,22 @@ def _normalize_compare_snapshot(
         "selected_count": _to_int_or_none(sp.get("selected_count")) if sp.get("selected_count") is not None else len(row_names),
     }
 
+    raw_tw = fc.get("track_weights")
+    norm_tw: dict[str, float] | None = None
+    if isinstance(raw_tw, dict):
+        tmp_tw: dict[str, float] = {}
+        for k, v in raw_tw.items():
+            fv = _to_float_or_none(v, min_val=0.0, max_val=1.0, digits=6)
+            if fv is not None:
+                tmp_tw[str(k)] = fv
+        if tmp_tw:
+            norm_tw = tmp_tw
+    scoring_ver = str(data.get("scoring_version") or fc.get("scoring_version") or "v1_linear_65_25_10")
+    mem_delay_cyc = _to_int_or_none(
+        data.get("memory_delay_cycles") if data.get("memory_delay_cycles") is not None else fc.get("memory_delay_cycles"),
+        min_val=0,
+    )
+
     fairness = {
         "freq_mhz": _to_float_or_none(fc.get("freq_mhz"), exclusive_min=0.0) or 100,
         "timing_source": str(fc.get("timing_source") or "mmio_timer (TIMER_MTIME @ 0x00030000)"),
@@ -1021,6 +1059,9 @@ def _normalize_compare_snapshot(
         "perf_basis": str(data["perf_basis"]) if data.get("perf_basis") else None,
         "has_hidden": any_hidden_row,
         "benchmark_tier": _infer_snapshot_benchmark_tier(data, tests_by_core),
+        "scoring_version": scoring_ver,
+        "track_weights": norm_tw,
+        "memory_delay_cycles": mem_delay_cyc if mem_delay_cyc is not None else 0,
         "toolchain": {
             "gcc": str(tc.get("gcc") or ""),
             "verilator": str(tc.get("verilator") or ""),
@@ -1236,6 +1277,7 @@ def _normalize_single_snapshot(
         "selected_count": _to_int_or_none(sp.get("selected_count")) if sp.get("selected_count") is not None else total_cnt,
     }
 
+    single_mem_delay = _to_int_or_none(hid_perf_sum.get("memory_delay_cycles"), min_val=0)
     fairness = {
         "freq_mhz": 100,
         "timing_source": "mmio_timer (TIMER_MTIME @ 0x00030000)",
@@ -1248,6 +1290,9 @@ def _normalize_single_snapshot(
         "perf_basis": "single_core_run",
         "has_hidden": any_hidden,
         "benchmark_tier": _infer_snapshot_benchmark_tier(data, {cn: tmap}),
+        "scoring_version": "v2_hierarchical_geomean",
+        "track_weights": None,
+        "memory_delay_cycles": single_mem_delay if single_mem_delay is not None else 0,
         "toolchain": {"gcc": "", "verilator": "", "ghdl": ""},
     }
 
@@ -1808,11 +1853,13 @@ def extract_trends(
                 "ci_run_url": ci.get("run_url"),
                 "rank": c.get("rank"),
                 "certification": c.get("certification"),
+                "overall_perf_score": c.get("overall_perf_score") if c.get("overall_perf_score") is not None else c.get("composite_score"),
                 "composite_score": c.get("composite_score"),
                 "perf_score": c.get("perf_score"),
                 "track_compute": pts_map.get("compute"),
                 "track_control": pts_map.get("control"),
                 "track_memory": pts_map.get("memory"),
+                "track_e2e_ref": pts_map.get("e2e_ref"),
                 "track_composite": pts_map.get("composite"),
                 "compliance_score": c.get("compliance_score"),
                 "code_density_score": c.get("code_density_score"),
@@ -2013,6 +2060,20 @@ def diff_snapshots(
     if base_tier != target_tier or base_tier == "mixed" or target_tier == "mixed":
         comp_warnings.append(
             f"评测档位不一致或混排: {base_tier} vs {target_tier}（缩短仿真估算 shortened_sim 与正式硬件全量 formal_hardware 不可直接横比）"
+        )
+    base_scoring_ver = str((base_rec.get("fairness") or {}).get("scoring_version") or "v1_linear_65_25_10")
+    target_scoring_ver = str((target_rec.get("fairness") or {}).get("scoring_version") or "v1_linear_65_25_10")
+    if base_scoring_ver != target_scoring_ver:
+        comp_warnings.append(
+            f"评分算法版本口径变更: {base_scoring_ver} vs {target_scoring_ver}（跨版本总分不可直接横比）"
+        )
+    base_mem_delay = (base_rec.get("fairness") or {}).get("memory_delay_cycles")
+    target_mem_delay = (target_rec.get("fairness") or {}).get("memory_delay_cycles")
+    base_mem_delay_i = int(base_mem_delay) if base_mem_delay is not None else 0
+    target_mem_delay_i = int(target_mem_delay) if target_mem_delay is not None else 0
+    if base_mem_delay_i != target_mem_delay_i:
+        comp_warnings.append(
+            f"访存赛道片外延迟配置不同: memory_delay_cycles={base_mem_delay_i} vs {target_mem_delay_i}（双延迟访存口径不一致，禁止直接横比）"
         )
 
     base_cores_map = {c["core"]: c for c in (base_rec.get("cores") or [])}

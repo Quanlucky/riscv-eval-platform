@@ -779,8 +779,14 @@ def synthesize_report_input_from_history(
                 "failed_func_tests": [],
                 "failed_perf_tests": [],
                 "composite_score": c.get("composite_score") or 0.0,
+                "overall_perf_score": c.get("overall_perf_score") if c.get("overall_perf_score") is not None else (c.get("composite_score") or 0.0),
                 "perf_score": c.get("perf_score") or 0.0,
                 "perf_track_scores": c.get("perf_track_scores"),
+                "memory_sub_scores": c.get("memory_sub_scores"),
+                "pareto_optimal": c.get("pareto_optimal"),
+                "min_track_score": c.get("min_track_score"),
+                "balance_ratio": c.get("balance_ratio"),
+                "arch_profile_tag": c.get("arch_profile_tag"),
                 "embench_perf_score": c.get("embench_perf_score"),
                 "compliance_score": c.get("compliance_score") or 0.0,
                 "code_density_score": c.get("code_density_score") or 0.0,
@@ -837,6 +843,8 @@ def synthesize_report_input_from_history(
         "perf_common_pass_count": fairness.get("perf_common_pass_count"),
         "perf_total_count": fairness.get("perf_total_count"),
         "perf_basis": fairness.get("perf_basis"),
+        "scoring_version": fairness.get("scoring_version"),
+        "memory_delay_cycles": fairness.get("memory_delay_cycles") or 0,
         "certifications": cert_map,
         "has_hidden": bool(fairness.get("has_hidden", False)),
         "visibility_summary": vis_map,
@@ -1181,6 +1189,9 @@ def build_report_payload(
             "perf_common_pass_count": data.get("perf_common_pass_count"),
             "perf_total_count": data.get("perf_total_count"),
             "perf_basis": data.get("perf_basis"),
+            "scoring_version": data.get("scoring_version") or (data.get("fairness_contract") or {}).get("scoring_version"),
+            "memory_delay_cycles": data.get("memory_delay_cycles") or (data.get("fairness_contract") or {}).get("memory_delay_cycles") or 0,
+            "track_rankings": data.get("track_rankings"),
             "suite_profile": data.get("suite_profile"),
             "certifications": data.get("certifications"),
             "has_hidden": bool(data.get("has_hidden", False)) or any(r.get("visibility") == "hidden" for r in rows),
@@ -2197,6 +2208,56 @@ body {
   border-radius: 999px;
   white-space: nowrap;
 }
+.pareto-chip {
+  display: inline-block;
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 1px 7px;
+  margin-left: 4px;
+  border-radius: 999px;
+  background: rgba(245, 158, 11, 0.16);
+  color: #b45309;
+  border: 1px solid rgba(245, 158, 11, 0.45);
+  white-space: nowrap;
+}
+[data-theme="dark"] .pareto-chip {
+  background: rgba(245, 158, 11, 0.22);
+  color: #fbbf24;
+  border-color: rgba(251, 191, 36, 0.45);
+}
+.track-badge-chip {
+  display: inline-block;
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 6px;
+  margin-left: 3px;
+  border-radius: 999px;
+  background: rgba(37, 99, 235, 0.10);
+  color: var(--accent);
+  border: 1px solid rgba(37, 99, 235, 0.28);
+  white-space: nowrap;
+}
+.profile-chip {
+  display: inline-block;
+  font-size: 10.5px;
+  font-weight: 500;
+  padding: 1px 6px;
+  margin-top: 2px;
+  border-radius: 6px;
+  background: var(--surface-alt);
+  color: var(--text-muted);
+  border: 1px solid var(--border);
+  white-space: nowrap;
+}
+.track-viz-grid {
+  display: grid;
+  grid-template-columns: minmax(260px, 330px) 1fr;
+  gap: 16px;
+  align-items: center;
+}
+@media (max-width: 860px) {
+  .track-viz-grid { grid-template-columns: 1fr; }
+}
 .cache-yes {
   background: rgba(59, 130, 246, 0.14);
   color: #2563eb;
@@ -2467,19 +2528,21 @@ body {
       </div>
       <div class="lb-controls">
         <div class="pill-group" id="lb-preset-pills">
-          <button class="pill active" data-preset="balanced">⚖️ 均衡综合榜 (65/25/10)</button>
-          <button class="pill" data-preset="speed">⚡ 纯速度榜 (90/10/0)</button>
-          <button class="pill" data-preset="coremark">🏁 CoreMark 仿真榜</button>
-          <button class="pill" data-preset="compliance">🛡️ 合规严谨榜 (40/60/0)</button>
+          <button class="pill active" data-preset="balanced">⚖️ 通用均衡 (33/33/33)</button>
+          <button class="pill" data-preset="dsp">🧮 算力/DSP (60/20/20)</button>
+          <button class="pill" data-preset="iot">🔀 控制/IoT (20/60/20)</button>
+          <button class="pill" data-preset="cache">💾 存储/Cache (20/20/60)</button>
+          <button class="pill" data-preset="e2e_ref">📦 端到端参考 (e2e_ref)</button>
+          <button class="pill" data-preset="coremark">🏁 CoreMark 估算</button>
         </div>
-        <span class="section-sub" id="lb-active-note">拖动滑块可实时自定义评分权重并重排榜单</span>
+        <span class="section-sub" id="lb-active-note">两级层次化加权几何平均 · 严格基线无关 · 拖动滑块实时按赛道权重几何重算</span>
       </div>
       <div class="slider-row" id="lb-sliders">
-        <span style="font-weight:700;color:var(--text);">自定义权重：</span>
-        <label class="slider-item">同频速度 <input type="range" id="w-perf" min="0" max="100" value="65"><span class="slider-pct" id="w-perf-lbl">65%</span></label>
-        <label class="slider-item">功能合规 <input type="range" id="w-comp" min="0" max="100" value="25"><span class="slider-pct" id="w-comp-lbl">25%</span></label>
-        <label class="slider-item">代码密度 <input type="range" id="w-code" min="0" max="100" value="10"><span class="slider-pct" id="w-code-lbl">10%</span></label>
-        <span style="margin-left:auto;color:var(--text-soft);font-family:var(--mono);font-size:11.5px;">自动归一化至 100%</span>
+        <span style="font-weight:700;color:var(--text);">三赛道权重：</span>
+        <label class="slider-item">🧮 计算 <input type="range" id="w-compute" min="0" max="100" value="33"><span class="slider-pct" id="w-compute-lbl">33.3%</span></label>
+        <label class="slider-item">🔀 控制 <input type="range" id="w-control" min="0" max="100" value="33"><span class="slider-pct" id="w-control-lbl">33.3%</span></label>
+        <label class="slider-item">💾 访存 <input type="range" id="w-memory" min="0" max="100" value="33"><span class="slider-pct" id="w-memory-lbl">33.3%</span></label>
+        <span style="margin-left:auto;color:var(--text-soft);font-family:var(--mono);font-size:11.5px;">自动归一化至 100% · 加权几何平均 (合规纯门禁 / 密度独立)</span>
       </div>
       <div class="table-wrap">
         <table class="data-table" id="lb-table">
@@ -2514,8 +2577,8 @@ body {
 
     <div class="card" id="perf-track-card" style="display:none; margin-bottom: 16px;">
       <div class="controls-bar" style="margin-bottom: 8px;">
-        <strong style="font-size: 14px;">📊 四赛道性能聚合对比（计算 / 控制流 / 访存 / 综合 · 对外不暴露隐藏单题明细）</strong>
-        <span style="font-size: 12px; color: var(--text-soft);">赛道得分 = 100 / 赛道相对基线几何平均周期比（&gt;100 超越基线）</span>
+        <strong style="font-size: 14px;">📊 正交三赛道雷达与双延迟访存分析（计算 / 控制流 / 访存 + 独立端到端参考组 · 零隐藏单题泄露）</strong>
+        <span style="font-size: 12px; color: var(--text-soft);">一级赛道内等权几何平均 · 二级三赛道加权几何平均 · 访存支持片上/片外双延迟</span>
       </div>
       <div id="perf-track-body"></div>
     </div>
@@ -2585,8 +2648,8 @@ body {
 
     <div class="card" id="perf-track-card" style="display:none; margin-bottom: 16px;">
       <div class="controls-bar" style="margin-bottom: 8px;">
-        <strong style="font-size: 14px;">📊 四赛道性能聚合对比（计算 / 控制流 / 访存 / 综合 · 对外不暴露隐藏单题明细）</strong>
-        <span style="font-size: 12px; color: var(--text-soft);">赛道得分 = 100 / 赛道相对基线几何平均周期比（&gt;100 超越基线）</span>
+        <strong style="font-size: 14px;">📊 正交三赛道雷达与双延迟访存分析（计算 / 控制流 / 访存 + 独立端到端参考组 · 零隐藏单题泄露）</strong>
+        <span style="font-size: 12px; color: var(--text-soft);">一级赛道内等权几何平均 · 二级三赛道加权几何平均 · 访存支持片上/片外双延迟</span>
       </div>
       <div id="perf-track-body"></div>
     </div>
@@ -2628,8 +2691,8 @@ body {
     <div class="dynprof-kpi-grid" id="dynprof-kpi-grid"></div>
     <div class="card" id="perf-track-card" style="display:none; margin-bottom: 16px;">
       <div class="controls-bar" style="margin-bottom: 8px;">
-        <strong style="font-size: 14px;">📊 四赛道性能聚合对比（计算 / 控制流 / 访存 / 综合 · 对外不暴露隐藏单题明细）</strong>
-        <span style="font-size: 12px; color: var(--text-soft);">赛道得分 = 100 / 赛道相对基线几何平均周期比（&gt;100 超越基线）</span>
+        <strong style="font-size: 14px;">📊 正交三赛道雷达与双延迟访存分析（计算 / 控制流 / 访存 + 独立端到端参考组 · 零隐藏单题泄露）</strong>
+        <span style="font-size: 12px; color: var(--text-soft);">一级赛道内等权几何平均 · 二级三赛道加权几何平均 · 访存支持片上/片外双延迟</span>
       </div>
       <div id="perf-track-body"></div>
     </div>
@@ -3798,7 +3861,7 @@ body {
     const grandInsts = (perfAllTr ? Number(perfAllTr.matched_retired || 0) : 0) + (pubTr ? Number(pubTr.matched_retired || 0) : 0)
       || tracks.reduce((s, t) => s + Number(t.matched_retired || 0), 0);
 
-    const perfTracks = tracks.filter(t => ["perf_compute", "perf_control", "perf_memory", "perf_composite"].includes(t.track));
+    const perfTracks = tracks.filter(t => ["perf_compute", "perf_control", "perf_memory", "perf_e2e_ref", "perf_composite"].includes(t.track));
     const pickTop = (list, cat) => {
       let best = null;
       list.forEach(t => {
@@ -4448,7 +4511,33 @@ body {
   let lbPreset = "balanced";
   let lbTrack = "ALL";
   let lbCache = "ALL";
-  let lbWeights = { perf: 65, comp: 25, code: 10 };
+  let lbWeights = { compute: 1 / 3, control: 1 / 3, memory: 1 / 3 };
+
+  function computeWeightedTrackGeomean(item, normW) {
+    const td = item.perf_track_details || {};
+    const ts = item.perf_track_scores || {};
+    const keys = ["compute", "control", "memory"];
+    let activeKeys = keys.filter(k => (td[k]?.total > 0) || (ts[k] != null));
+    if (!activeKeys.length) {
+      return Number(item.overall_perf_score ?? item.composite_score ?? item.perf_score ?? 0);
+    }
+    let wSum = 0;
+    activeKeys.forEach(k => { wSum += (normW[k] || 0); });
+    if (wSum <= 0) {
+      return Number(item.overall_perf_score ?? item.composite_score ?? item.perf_score ?? 0);
+    }
+    let logSum = 0;
+    for (const k of activeKeys) {
+      const wk = (normW[k] || 0) / wSum;
+      if (wk <= 0) continue;
+      const rawV = td[k]?.raw_score ?? td[k]?.score ?? ts[k];
+      if (rawV == null || Number(rawV) <= 0) {
+        return 0.0;
+      }
+      logSum += wk * Math.log(Number(rawV));
+    }
+    return Math.exp(logSum);
+  }
 
   function renderCacheBadge(it) {
     const m = DATA.core_meta[it.core] || {};
@@ -4703,19 +4792,39 @@ body {
 
     const hasPPA = rawList.some(x => x.ppa && (x.ppa.area_kge || x.ppa.lut_count || x.ppa.fmax_mhz));
     const hasCm3 = rawList.some(x => x.coremark_o3 != null) || (DATA.coremark_scores || []).some(x => x.name === "coremark_o3");
+    const hasE2eRef = rawList.some(x => (x.perf_track_scores?.e2e_ref != null) || ((x.perf_track_details?.e2e_ref?.total || 0) > 0));
+    const hasThreeTracks = rawList.some(x => {
+      const pts = x.perf_track_scores || {};
+      const ptd = x.perf_track_details || {};
+      return ["compute", "control", "memory"].some(k => pts[k] != null || (ptd[k]?.total || 0) > 0);
+    });
 
-    const sumW = lbWeights.perf + lbWeights.comp + lbWeights.code;
-    const wp = sumW > 0 ? lbWeights.perf / sumW : 1;
-    const wc = sumW > 0 ? lbWeights.comp / sumW : 0;
-    const wd = sumW > 0 ? lbWeights.code / sumW : 0;
+    const sumW = lbWeights.compute + lbWeights.control + lbWeights.memory;
+    const normW = sumW > 0
+      ? { compute: lbWeights.compute / sumW, control: lbWeights.control / sumW, memory: lbWeights.memory / sumW }
+      : { compute: 1 / 3, control: 1 / 3, memory: 1 / 3 };
 
-    document.getElementById("w-perf-lbl").textContent = `${Math.round(wp * 100)}%`;
-    document.getElementById("w-comp-lbl").textContent = `${Math.round(wc * 100)}%`;
-    document.getElementById("w-code-lbl").textContent = `${Math.round(wd * 100)}%`;
+    const fmtPct = v => (Math.abs(v * 100 - 33.3333) < 0.2 ? "33.3%" : `${Math.round(v * 100)}%`);
+    const wcEl = document.getElementById("w-compute-lbl");
+    const wkEl = document.getElementById("w-control-lbl");
+    const wmEl = document.getElementById("w-memory-lbl");
+    if (wcEl) wcEl.textContent = fmtPct(normW.compute);
+    if (wkEl) wkEl.textContent = fmtPct(normW.control);
+    if (wmEl) wmEl.textContent = fmtPct(normW.memory);
 
     const scored = rawList.map(item => {
       const m = DATA.core_meta[item.core] || {};
-      const dynScore = Number((wp * (item.perf_score ?? 0) + wc * (item.compliance_score ?? 0) + wd * (item.code_density_score ?? 100)).toFixed(1));
+      let dynScoreRaw;
+      if (lbPreset === "e2e_ref") {
+        dynScoreRaw = Number(item.perf_track_details?.e2e_ref?.raw_score ?? item.perf_track_scores?.e2e_ref ?? 0);
+      } else if (lbPreset === "coremark") {
+        dynScoreRaw = Number(item.coremark_o3 ?? item.coremark_o2 ?? 0);
+      } else if (hasThreeTracks) {
+        dynScoreRaw = computeWeightedTrackGeomean(item, normW);
+      } else {
+        dynScoreRaw = Number(item.overall_perf_score ?? item.composite_score ?? item.perf_score ?? 0);
+      }
+      const dynScore = Number(dynScoreRaw.toFixed(1));
       const cmRef = item.coremark_o3 ?? item.coremark_o2;
       const areaEff = (item.ppa && item.ppa.area_kge && cmRef)
         ? Number((cmRef / item.ppa.area_kge).toFixed(3))
@@ -4730,6 +4839,7 @@ body {
         isa_probe: item.isa_probe || m.isa_probe || null,
         eligible_for_rank: eligible,
         certification: cert,
+        dyn_score_raw: dynScoreRaw,
         dyn_score: dynScore,
         area_eff: areaEff,
       };
@@ -4738,36 +4848,42 @@ body {
     const certOrder = (a, b) => (a.eligible_for_rank === b.eligible_for_rank ? 0 : (a.eligible_for_rank ? -1 : 1));
     if (lbPreset === "coremark") {
       scored.sort((a, b) => certOrder(a, b) || ((b.coremark_o3 ?? b.coremark_o2 ?? -1) - (a.coremark_o3 ?? a.coremark_o2 ?? -1)));
-    } else if (lbPreset === "compliance") {
-      scored.sort((a, b) => certOrder(a, b) || (a.fail_count - b.fail_count) || (b.dyn_score - a.dyn_score));
+    } else if (lbPreset === "e2e_ref") {
+      scored.sort((a, b) => certOrder(a, b) || ((b.perf_track_scores?.e2e_ref ?? -1) - (a.perf_track_scores?.e2e_ref ?? -1)));
     } else {
-      scored.sort((a, b) => certOrder(a, b) || (b.dyn_score - a.dyn_score) || (b.perf_score - a.perf_score));
+      scored.sort((a, b) => certOrder(a, b) || (b.dyn_score_raw - a.dyn_score_raw) || ((b.perf_score ?? 0) - (a.perf_score ?? 0)));
     }
 
     const medals = ["🥇 #1", "🥈 #2", "🥉 #3"];
-    const maxScore = Math.max(...scored.map(x => x.dyn_score), 100);
+    const maxScore = Math.max(...scored.map(x => x.dyn_score), lbPreset === "coremark" ? 1 : 100);
     const hasHidden = Boolean(DATA.has_hidden) || scored.some(x => (x.hidden_total_count || 0) > 0);
+    const scoreColTitle = lbPreset === "coremark"
+      ? "CoreMark/MHz<br><span style=\"font-weight:500;font-size:10px;color:var(--text-soft);\">独立估算参考</span>"
+      : (lbPreset === "e2e_ref"
+          ? "端到端参考分<br><span style=\"font-weight:500;font-size:10px;color:var(--text-soft);\">e2e_ref 不计权</span>"
+          : "性能总分<br><span style=\"font-weight:500;font-size:10px;color:var(--text-soft);\">两级加权几何</span>");
 
     document.getElementById("lb-head").innerHTML = `<tr>
       <th class="center">排名</th>
-      <th class="left">处理器核</th>
+      <th class="left">处理器核 · 帕累托与单项徽章</th>
       <th class="center">ISA Profile</th>
       <th class="center">Cache 结构</th>
-      <th>综合分</th>
-      ${hasHidden ? "<th>公开分<br><span style=\"font-weight:500;font-size:10px;color:var(--text-soft);\">Public</span></th><th>🔒 隐藏分<br><span style=\"font-weight:500;font-size:10px;color:var(--text-soft);\">Hidden</span></th>" : ""}
-      <th>性能分<br><span style="font-weight:500;font-size:10px;color:var(--text-soft);">仅 bench 组</span></th>
+      <th>${scoreColTitle}</th>
+      ${hasHidden ? "<th>公开门禁<br><span style=\"font-weight:500;font-size:10px;color:var(--text-soft);\">Public L1</span></th><th>🔒 隐藏总分<br><span style=\"font-weight:500;font-size:10px;color:var(--text-soft);\">Hidden</span></th>" : ""}
+      <th>正交三赛道<br><span style="font-weight:500;font-size:10px;color:var(--text-soft);">算 / 控 / 存</span></th>
+      <th>Min-Track<br><span style="font-weight:500;font-size:10px;color:var(--text-soft);">短板 · 均衡度</span></th>
+      ${hasE2eRef ? "<th>端到端参考<br><span style=\"font-weight:500;font-size:10px;color:var(--text-soft);\">e2e_ref</span></th>" : ""}
       <th>性能周期比</th>
       <th>均值CPI</th>
-      <th>四赛道<br><span style="font-weight:500;font-size:10px;color:var(--text-soft);">算 / 控 / 存 / 综</span></th>
-      <th>CoreMark<br><span style="font-weight:500;font-size:10px;color:var(--text-soft);">${hasCm3 ? "-O2/-O3 仿真估算*" : "统一 -O2 仿真估算*"}</span></th>
-      <th>功能合规分<br><span style="font-weight:500;font-size:10px;color:var(--text-soft);">兼容通过·全集覆盖</span></th>
-      <th>代码密度</th>
+      <th>CoreMark<br><span style="font-weight:500;font-size:10px;color:var(--text-soft);">${hasCm3 ? "-O2/-O3 估算*" : "-O2 估算*"}</span></th>
+      <th>L1 门禁 (独立)<br><span style="font-weight:500;font-size:10px;color:var(--text-soft);">0/1 准入不计权</span></th>
+      <th>代码密度<br><span style="font-weight:500;font-size:10px;color:var(--text-soft);">独立诊断列</span></th>
       ${hasPPA ? "<th>面积/Fmax</th><th>面积效率</th>" : ""}
       <th class="center">认证与状态</th>
     </tr>`;
 
     let officialRank = 0;
-    const totalCols = 13 + (hasHidden ? 2 : 0) + (hasPPA ? 2 : 0);
+    const totalCols = 13 + (hasHidden ? 2 : 0) + (hasE2eRef ? 1 : 0) + (hasPPA ? 2 : 0);
     document.getElementById("lb-body").innerHTML = scored.length ? scored.map(it => {
       let rankHtml;
       if (it.eligible_for_rank) {
@@ -4775,7 +4891,7 @@ body {
         officialRank += 1;
         rankHtml = `<span class="rank-medal">${medal}</span>`;
       } else {
-        rankHtml = `<span class="lb-ref-tag" title="未通过功能合规门禁，不计入正式名次，仅保留性能实测供参考">⚠️ 参考</span>`;
+        rankHtml = `<span class="lb-ref-tag" title="未通过功能合规门禁，不计入正式名次与帕累托前沿，仅保留性能实测供参考">⚠️ 参考</span>`;
       }
       const col = CORE_COLOR[it.core] || "var(--accent)";
       const cmStr = hasCm3
@@ -4802,55 +4918,78 @@ body {
         statusBadge = `<span class="badge st-PASS">✅ 正式上榜</span> <span class="badge st-SKIP_INCOMPATIBLE">跳过 ${it.skip_count} 项</span>`;
       }
       const compDetail = (it.func_total_count > 0)
-        ? `功能 ${it.func_pass_count}/${it.func_total_count - it.func_skip_count} · 全集 ${(it.full_pass_rate_pct ?? 0).toFixed(0)}%`
-        : `${it.pass_count}/${it.total_count - it.skip_count - (it.gated_count || 0)} · 覆盖 ${(it.full_pass_rate_pct ?? 0).toFixed(0)}%`;
+        ? `${it.func_pass_count}/${it.func_total_count - it.func_skip_count}`
+        : `${it.pass_count}/${it.total_count - it.skip_count - (it.gated_count || 0)}`;
       const ppaCells = hasPPA
         ? `<td>${it.ppa?.area_kge ? it.ppa.area_kge + " kGE" : (it.ppa?.lut_count ? it.ppa.lut_count + " LUT" : "-")}${it.ppa?.fmax_mhz ? " / " + it.ppa.fmax_mhz + "MHz" : ""}</td><td>${it.area_eff ? it.area_eff + " CM/MHz/kGE" : "-"}</td>`
         : "";
-      const perfScoreStr = (it.cycle_ratio_all_common && it.perf_score != null) ? `<b>${Number(it.perf_score).toFixed(1)}</b>` : "-";
       const visCells = hasHidden
         ? `<td>${it.public_score != null ? `<b>${Number(it.public_score).toFixed(1)}</b>` : "-"} <span style="color:var(--text-soft);">(${it.public_pass_count ?? 0}/${it.public_total_count ?? 0})</span></td><td>${it.hidden_score != null ? `<b>${Number(it.hidden_score).toFixed(1)}</b>` : "-"} <span style="color:var(--text-soft);">(${it.hidden_pass_count ?? 0}/${it.hidden_total_count ?? 0})</span></td>`
         : "";
+      const paretoChip = it.pareto_optimal
+        ? `<span class="pareto-chip" title="三维赛道 (Compute, Control, Memory) 帕累托最优前沿：无其他正式核在三赛道同时不弱于本核且至少一维更强">⭐ 帕累托最优</span>`
+        : "";
+      const trackBadgeHtml = (it.track_badges || [])
+        .map(b => `<span class="track-badge-chip">${esc(b.icon || "")} ${esc(b.label || "")}</span>`)
+        .join("");
+      const profileHtml = it.arch_profile_tag ? `<div><span class="profile-chip">${esc(it.arch_profile_tag)}</span></div>` : "";
+      const minTrackCell = (it.min_track_score != null && it.min_track_name)
+        ? `<b>${Number(it.min_track_score).toFixed(1)}</b> <span style="color:var(--text-soft);font-size:11px;">(${esc(it.min_track_name)}${it.balance_ratio != null ? " · " + Number(it.balance_ratio).toFixed(2) : ""})</span>`
+        : "-";
+      const e2eCell = hasE2eRef
+        ? `<td>${it.perf_track_scores?.e2e_ref != null ? `<b>${Number(it.perf_track_scores.e2e_ref).toFixed(1)}</b>` : "-"}</td>`
+        : "";
+      const scoreValTxt = lbPreset === "coremark"
+        ? (it.dyn_score_raw > 0 ? it.dyn_score_raw.toFixed(3) : "-")
+        : it.dyn_score.toFixed(1);
       return `<tr class="${it.eligible_for_rank ? "" : "lb-row-disqualified"}">
         <td class="center">${rankHtml}</td>
         <td class="left">
           <span class="core-dot" style="background:${col};"></span>
           <span class="prog-name">${esc(it.display_name)}</span>
           <span class="tag" style="margin-left:5px;">${esc(it.language)}</span>
+          ${paretoChip}${trackBadgeHtml}${profileHtml}
         </td>
         <td class="center">${renderIsaBadge(it.isa_profile)}${renderProbeChip(it.isa_probe)}</td>
         <td class="center">${renderCacheBadge(it)}</td>
         <td>
           <span class="score-pill">
             <span class="score-track"><span class="score-fill" style="width:${Math.min(100, (it.dyn_score / maxScore) * 100).toFixed(1)}%;background:${col};"></span></span>
-            <b style="color:${col};">${it.dyn_score.toFixed(1)}</b>
+            <b style="color:${col};">${scoreValTxt}</b>
           </span>
         </td>
         ${visCells}
-        <td>${perfScoreStr}</td>
-        <td>${it.cycle_ratio_all_common ? it.cycle_ratio_all_common.toFixed(2) + "×" : "-"}</td>
-        <td>${it.avg_cpi ? it.avg_cpi.toFixed(2) : "-"}</td>
         <td>${(() => {
           const pts = it.perf_track_scores;
-          if (pts && (pts.compute != null || pts.control != null || pts.memory != null || pts.composite != null)) {
-            const fmtT = v => (v != null ? Number(v).toFixed(0) : "-");
-            return `<span style="font-family:var(--mono);font-size:11.5px;">${fmtT(pts.compute)} / ${fmtT(pts.control)} / ${fmtT(pts.memory)} / ${fmtT(pts.composite)}</span>`;
+          if (pts && (pts.compute != null || pts.control != null || pts.memory != null)) {
+            const fmtT = (k, v) => {
+              if (v == null) return "-";
+              const is1 = (it.track_ranks?.[k] === 1);
+              return is1 ? `<b style="color:var(--accent);">${Number(v).toFixed(0)}★</b>` : Number(v).toFixed(0);
+            };
+            return `<span style="font-family:var(--mono);font-size:11.5px;">${fmtT("compute", pts.compute)} / ${fmtT("control", pts.control)} / ${fmtT("memory", pts.memory)}</span>`;
           }
           return it.embench_perf_score ? `${Number(it.embench_perf_score).toFixed(1)} <span style="color:var(--text-soft);font-size:10px;">(旧)</span>` : "-";
         })()}</td>
+        <td>${minTrackCell}</td>
+        ${e2eCell}
+        <td>${it.cycle_ratio_all_common ? it.cycle_ratio_all_common.toFixed(2) + "×" : "-"}</td>
+        <td>${it.avg_cpi ? it.avg_cpi.toFixed(2) : "-"}</td>
         <td>${esc(cmStr)}</td>
-        <td>${it.compliance_score.toFixed(1)} <span style="color:var(--text-soft);">(${compDetail})</span></td>
-        <td>${it.code_density_score.toFixed(1)}</td>
+        <td>${Number(it.compliance_score ?? 0).toFixed(1)} <span style="color:var(--text-soft);">(${compDetail})</span></td>
+        <td>${Number(it.code_density_score ?? 0).toFixed(1)}</td>
         ${ppaCells}
         <td class="center">${statusBadge}</td>
       </tr>`;
     }).join("") : `<tr><td colspan="${totalCols}" class="center" style="padding:22px;color:var(--text-soft);">${activeStdSub ? `当前暂无正式提交的 <b>${esc(activeStdSub.isa_class)}</b> 处理器核（本分榜功能门禁：${esc(activeStdSub.func_desc)} · 统一 -O2 + MMIO 计时）。` : "当前 ISA + Cache 筛选组合下暂无匹配处理器核，请切换过滤条件。"}</td></tr>`;
 
     const ppaHintEl = document.getElementById("lb-ppa-hint");
+    const memDelayN = Number(DATA.memory_delay_cycles || DATA.fairness_contract?.memory_delay_cycles || 0);
+    const memDelayTxt = memDelayN > 0 ? `；访存赛道采用 <code>lat=0</code> 片上 SRAM + <code>lat=${memDelayN}</code> 片外延迟几何合成` : "";
     if (hasPPA) {
-      ppaHintEl.innerHTML = `✅ 已检测到 <code>core.yaml</code> 综合 PPA 数据，已自动激活面积/主频与面积效率列。<b>打分口径分离</b>：性能分严格基于性能组（<code>bench</code>）共同 PASS 交集，L1 功能组决定正式上榜资格（未过功能门禁核标为 <code>⚠️ 参考</code>）。`;
+      ppaHintEl.innerHTML = `✅ 已检测到 <code>core.yaml</code> 综合 PPA 数据，已自动激活面积/主频与面积效率列。<b>公平打分规则</b>：L1 功能合规回归 0/1 准入硬门禁，代码密度独立展示，主榜总分采用正交三赛道两级层次化加权几何平均${memDelayTxt}。`;
     } else if (lbBoard === "standard") {
-      ppaHintEl.innerHTML = `🏛️ <b>标准榜规则（2026-12-22 定案 · 三类 ISA 独立分榜 + 统一 -O2 + 统一 MMIO 计时）</b>：按提交核硬件扩展自动归入 <code>RV32I 榜 (18项功能)</code> / <code>RV32IM 榜 (27项功能)</code> / <code>RV32IMC 榜 (28项功能)</code> 独立排名，全部 C 性能基准严格锁定 <code>-O2</code>（消除 CoreMark 多编译档位重复计权），周期计时 100% 走外置 MMIO <code>TIMER_MTIME (0x00030000)</code>；L1 功能组零缺陷方可获正式名次。*<code>CoreMark/MHz</code> 为仿真估算，非官方认证成绩。`;
+      ppaHintEl.innerHTML = `🏛️ <b>公平打分标准榜（<code>v2_hierarchical_geomean</code> · 三类 ISA 分榜 + 两级几何平均 + 帕累托前沿）</b>：按提交核硬件扩展自动归入 <code>RV32I / RV32IM / RV32IMC</code> 独立分榜，全部性能基准统一 <code>-O2</code> 与外置 MMIO 计时；<b>L1 合规回归 0/1 硬门禁</b>，<b>代码密度与 e2e_ref / CoreMark 独立列示不混算</b>，性能总分由计算/控制/访存正交三赛道两级加权几何平均合成（严格基线无关、题数无关）${memDelayTxt}。`;
     } else {
       ppaHintEl.innerHTML = `🚀 <b>性能极限榜规则（允许不同编译方式 · 跨 ISA / 含消融）</b>：允许自由探索不同编译优化档位（如 <code>-Os</code> / <code>-O3</code> / 自定义参数）、跨 ISA 扩展、Cache 与消融变体展示性能上限（与标准榜严格隔离）。*<code>CoreMark/MHz</code> 为周期级仿真估算，非 EEMBC 官方认证成绩。`;
     }
@@ -4917,9 +5056,10 @@ body {
         </div>
       </div>
       <div class="contract-card">
-        <div class="contract-title"><span>🎯 性能打分分离 & 指令流自证</span><span class="badge st-PASS">${DATA.perf_common_pass_count ?? fc.all_common_pass}/${fc.perf_programs ?? fc.total_programs} 性能交集</span></div>
+        <div class="contract-title"><span>🎯 两级几何打分 & 双延迟访存契约</span><span class="badge st-PASS">${esc(fc.scoring_version || "v2_hierarchical_geomean")}</span></div>
         <div class="contract-body">
-          性能分严格剥离短指令单测，仅基于性能组共同 PASS 交集（<b>${DATA.perf_common_pass_count ?? fc.all_common_pass}/${fc.perf_programs ?? fc.total_programs}</b>）取几何平均；功能组决定认证上榜资格。<br>
+          三赛道等权两级加权几何平均（<code>compute / control / memory</code>，严格基线无关）；L1 合规纯门禁，代码密度与 <code>e2e_ref</code> 独立展示。<br>
+          ${Number(fc.memory_delay_cycles || DATA.memory_delay_cycles || 0) > 0 ? `访存双存储延迟：<b>片上 <code>lat=0</code> + 片外 <code>lat=${Number(fc.memory_delay_cycles || DATA.memory_delay_cycles)}</code></b> 等权几何合成。<br>` : ""}
           ${instHtml}
         </div>
       </div>
@@ -4977,9 +5117,9 @@ body {
         }).join("<br>");
         return `
       <div class="contract-card">
-        <div class="contract-title"><span>🛡️ 公开 / 隐藏测试分离与四赛道聚合脱敏</span><span class="badge st-PASS">REDACTED</span></div>
+        <div class="contract-title"><span>🛡️ 公开 / 隐藏测试分离与正交赛道聚合脱敏</span><span class="badge st-PASS">REDACTED</span></div>
         <div class="contract-body">
-          公开集 <b>${pubCnt}</b> 项 + 外部私有隐藏集 <b>${hidCnt}</b> 项；对外仅输出四赛道聚合得分与通过率，不暴露隐藏逐题明细、单题周期与代码指纹。<br>
+          公开集 <b>${pubCnt}</b> 项 + 外部私有隐藏集 <b>${hidCnt}</b> 项；对外仅输出正交三赛道与端到端参考组聚合得分，不暴露隐藏逐题明细、单题周期与代码指纹。<br>
           ${linesHtml}
         </div>
       </div>`;
@@ -5005,30 +5145,47 @@ body {
     `;
   }
 
-  // Wire leaderboard presets & sliders
+  // Wire leaderboard scenario presets & 3-track geometric sliders
   const PRESET_MAP = {
-    balanced: { perf: 65, comp: 25, code: 10 },
-    speed: { perf: 90, comp: 10, code: 0 },
-    coremark: { perf: 80, comp: 20, code: 0 },
-    compliance: { perf: 40, comp: 60, code: 0 },
+    balanced: { compute: 1 / 3, control: 1 / 3, memory: 1 / 3, ui: [33, 33, 33] },
+    dsp:      { compute: 60, control: 20, memory: 20, ui: [60, 20, 20] },
+    iot:      { compute: 20, control: 60, memory: 20, ui: [20, 60, 20] },
+    cache:    { compute: 20, control: 20, memory: 60, ui: [20, 20, 60] },
   };
+  function syncTrackSliders(pObj) {
+    const u = pObj.ui || [Math.round(pObj.compute), Math.round(pObj.control), Math.round(pObj.memory)];
+    const ec = document.getElementById("w-compute");
+    const ek = document.getElementById("w-control");
+    const em = document.getElementById("w-memory");
+    if (ec) ec.value = u[0];
+    if (ek) ek.value = u[1];
+    if (em) em.value = u[2];
+  }
   bindPills("lb-preset-pills", "data-preset", p => {
     lbPreset = p;
     if (PRESET_MAP[p]) {
-      lbWeights = { ...PRESET_MAP[p] };
-      document.getElementById("w-perf").value = lbWeights.perf;
-      document.getElementById("w-comp").value = lbWeights.comp;
-      document.getElementById("w-code").value = lbWeights.code;
+      lbWeights = { compute: PRESET_MAP[p].compute, control: PRESET_MAP[p].control, memory: PRESET_MAP[p].memory };
+      syncTrackSliders(PRESET_MAP[p]);
+    }
+    const sliderRow = document.getElementById("lb-sliders");
+    if (sliderRow) {
+      sliderRow.style.opacity = (p === "e2e_ref" || p === "coremark") ? "0.45" : "1";
     }
     renderLeaderboard();
   });
-  ["perf", "comp", "code"].forEach(k => {
+  ["compute", "control", "memory"].forEach(k => {
     const el = document.getElementById("w-" + k);
     if (el) {
       el.addEventListener("input", () => {
         lbPreset = "custom";
         document.querySelectorAll("#lb-preset-pills .pill").forEach(b => b.classList.remove("active"));
-        lbWeights[k] = Number(el.value);
+        const sliderRow = document.getElementById("lb-sliders");
+        if (sliderRow) sliderRow.style.opacity = "1";
+        lbWeights = {
+          compute: Number(document.getElementById("w-compute")?.value || 0),
+          control: Number(document.getElementById("w-control")?.value || 0),
+          memory: Number(document.getElementById("w-memory")?.value || 0),
+        };
         renderLeaderboard();
       });
     }
@@ -5038,22 +5195,6 @@ body {
     lbBoard = b;
     lbTrack = "ALL";
     lbCache = "ALL";
-    if (b === "open" && lbPreset === "balanced") {
-      // 切换到性能极限榜时默认切至纯速度/极限视角，用户仍可自由切换预设或拖动滑块
-      lbPreset = "speed";
-      lbWeights = { ...PRESET_MAP.speed };
-      document.getElementById("w-perf").value = lbWeights.perf;
-      document.getElementById("w-comp").value = lbWeights.comp;
-      document.getElementById("w-code").value = lbWeights.code;
-      document.querySelectorAll("#lb-preset-pills .pill").forEach(el => el.classList.toggle("active", el.getAttribute("data-preset") === "speed"));
-    } else if (b === "standard" && lbPreset === "speed") {
-      lbPreset = "balanced";
-      lbWeights = { ...PRESET_MAP.balanced };
-      document.getElementById("w-perf").value = lbWeights.perf;
-      document.getElementById("w-comp").value = lbWeights.comp;
-      document.getElementById("w-code").value = lbWeights.code;
-      document.querySelectorAll("#lb-preset-pills .pill").forEach(el => el.classList.toggle("active", el.getAttribute("data-preset") === "balanced"));
-    }
     renderBoardAndTrackControls();
     renderLeaderboard();
   });
@@ -5747,15 +5888,69 @@ body {
     renderHistoryLedger();
   }
 
+  function renderTrackRadarSvg(lb) {
+    const axes = [
+      { key: "compute", label: "🧮 计算 (Compute)", angle: -Math.PI / 2 },
+      { key: "control", label: "🔀 控制 (Control)", angle: Math.PI / 6 },
+      { key: "memory",  label: "💾 访存 (Memory)",  angle: 5 * Math.PI / 6 },
+    ];
+    const validCores = lb.filter(e =>
+      axes.every(ax => (e.perf_track_details?.[ax.key]?.score ?? e.perf_track_scores?.[ax.key]) != null)
+    );
+    if (!validCores.length) return "";
+    let maxVal = 120;
+    validCores.forEach(e => {
+      axes.forEach(ax => {
+        const v = Number(e.perf_track_details?.[ax.key]?.score ?? e.perf_track_scores?.[ax.key] ?? 0);
+        if (v > maxVal) maxVal = v;
+      });
+    });
+    const scaleMax = Math.ceil(maxVal / 50) * 50;
+    const cx = 155, cy = 138, R = 92;
+    const pt = (val, ang) => {
+      const r = Math.max(0, Math.min(1, val / scaleMax)) * R;
+      return [cx + r * Math.cos(ang), cy + r * Math.sin(ang)];
+    };
+    const rings = [0.25, 0.5, 0.75, 1.0].map(f => {
+      const pts = axes.map(ax => pt(scaleMax * f, ax.angle).map(n => n.toFixed(1)).join(",")).join(" ");
+      return `<polygon points="${pts}" fill="none" stroke="var(--border-strong)" stroke-width="1" opacity="0.55" />`;
+    }).join("");
+    const basePts = axes.map(ax => pt(100, ax.angle).map(n => n.toFixed(1)).join(",")).join(" ");
+    const baseRing = `<polygon points="${basePts}" fill="none" stroke="#94a3b8" stroke-width="1.4" stroke-dasharray="4,3" />`;
+    const spokes = axes.map(ax => {
+      const [x2, y2] = pt(scaleMax, ax.angle);
+      const [lx, ly] = pt(scaleMax * 1.18, ax.angle);
+      const anchor = Math.abs(Math.cos(ax.angle)) < 0.2 ? "middle" : (Math.cos(ax.angle) > 0 ? "start" : "end");
+      return `<line x1="${cx}" y1="${cy}" x2="${x2.toFixed(1)}" y2="${y2.toFixed(1)}" stroke="var(--border-strong)" stroke-width="1" />
+        <text x="${lx.toFixed(1)}" y="${ly.toFixed(1)}" text-anchor="${anchor}" fill="var(--text)" font-size="11" font-weight="600">${esc(ax.label)}</text>`;
+    }).join("");
+    const polys = validCores.map(e => {
+      const col = CORE_COLOR[e.core] || "var(--accent)";
+      const coords = axes.map(ax => {
+        const v = Number(e.perf_track_details?.[ax.key]?.score ?? e.perf_track_scores?.[ax.key] ?? 0);
+        return pt(v, ax.angle);
+      });
+      const pStr = coords.map(([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`).join(" ");
+      const dots = coords.map(([x, y]) => `<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="3.2" fill="${col}" />`).join("");
+      const tip = `${e.core}: C=${Number(e.perf_track_scores?.compute ?? 0).toFixed(1)}, K=${Number(e.perf_track_scores?.control ?? 0).toFixed(1)}, M=${Number(e.perf_track_scores?.memory ?? 0).toFixed(1)}`;
+      return `<g><title>${esc(tip)}</title><polygon points="${pStr}" fill="${col}" fill-opacity="0.16" stroke="${col}" stroke-width="2" />${dots}</g>`;
+    }).join("");
+    return `<svg viewBox="0 0 310 265" width="100%" style="max-width:320px;display:block;margin:0 auto;">
+      ${rings}${baseRing}${spokes}${polys}
+      <text x="${cx}" y="256" text-anchor="middle" fill="var(--text-soft)" font-size="10">虚线 = 基线 100.0 · 满环 = ${scaleMax}</text>
+    </svg>`;
+  }
+
   function renderPerfTrackSection() {
     const card = document.getElementById("perf-track-card");
     const body = document.getElementById("perf-track-body");
     if (!card || !body) return;
     const trackMeta = [
-      { key: "compute", label: "计算赛道 (Compute)" },
-      { key: "control", label: "控制流赛道 (Control)" },
-      { key: "memory", label: "访存赛道 (Memory)" },
-      { key: "composite", label: "综合赛道 (Composite)" },
+      { key: "compute",   label: "🧮 计算赛道 (Compute)",          role: "主榜计权 (1/3)" },
+      { key: "control",   label: "🔀 控制流赛道 (Control)",        role: "主榜计权 (1/3)" },
+      { key: "memory",    label: "💾 访存赛道 (Memory)",           role: "主榜计权 (1/3)" },
+      { key: "e2e_ref",   label: "📦 端到端参考组 (E2E Ref)",      role: "独立参考 (不计权)" },
+      { key: "composite", label: "综合赛道 (Composite · 历史)",     role: "历史兼容" },
     ];
     if (IS_COMPARE) {
       const lb = DATA.leaderboard || [];
@@ -5774,13 +5969,49 @@ body {
           const td = e.perf_track_details?.[tm.key] || {};
           const sc = td.score ?? e.perf_track_scores?.[tm.key] ?? null;
           const rt = td.cycle_ratio ?? null;
+          const rk = e.track_ranks?.[tm.key];
+          const crown = rk === 1 ? ` <span style="color:#d97706;font-weight:700;">👑#1</span>` : (rk ? ` <span style="color:var(--text-soft);font-size:11px;">#${rk}</span>` : "");
           const cntTxt = (td.total > 0) ? ` <span style="color:var(--text-soft);font-size:11px;">(${td.pass ?? 0}/${td.total})</span>` : "";
           const rtTxt = rt != null ? ` · <span style="color:var(--text-soft);">${Number(rt).toFixed(2)}×</span>` : "";
-          return `<td>${sc != null ? `<b>${Number(sc).toFixed(1)}</b>` : "-"}${rtTxt}${cntTxt}</td>`;
+          return `<td>${sc != null ? `<b>${Number(sc).toFixed(1)}</b>` : "-"}${crown}${rtTxt}${cntTxt}</td>`;
         }).join("");
-        return `<tr><td class="left"><b>${esc(tm.label)}</b></td>${tCells}</tr>`;
+        return `<tr><td class="left"><b>${esc(tm.label)}</b><br><span style="font-size:10.5px;color:var(--text-soft);">${esc(tm.role)}</span></td>${tCells}</tr>`;
       }).join("");
-      body.innerHTML = `<div class="table-wrap"><table class="data-table"><thead><tr><th class="left">性能赛道</th>${headCols}</tr></thead><tbody>${bodyRows}</tbody></table></div>`;
+
+      const hasDualMem = lb.some(e => Boolean(e.perf_track_details?.memory?.dual_latency));
+      let dualMemHtml = "";
+      if (hasDualMem) {
+        const delayN = lb.find(e => e.perf_track_details?.memory?.memory_delay_cycles)?.perf_track_details?.memory?.memory_delay_cycles || DATA.memory_delay_cycles || 6;
+        const mRows = CORES.map(cn => {
+          const e = lb.find(x => x.core === cn) || {};
+          const md = e.perf_track_details?.memory || {};
+          const idS = md.ideal_score != null ? `<b>${Number(md.ideal_score).toFixed(1)}</b>` : "-";
+          const dlS = md.delayed_score != null ? `<b>${Number(md.delayed_score).toFixed(1)}</b>` : "-";
+          const syS = md.score != null ? `<b style="color:${CORE_COLOR[cn]};">${Number(md.score).toFixed(1)}</b>` : "-";
+          const sdS = md.slowdown_ratio != null ? `${Number(md.slowdown_ratio).toFixed(2)}×` : "-";
+          return `<tr>
+            <td class="left"><span class="core-dot" style="background:${CORE_COLOR[cn]};"></span><b>${esc(cn)}</b></td>
+            <td class="center">${renderCacheBadge(e)}</td>
+            <td>${idS}</td>
+            <td>${dlS}</td>
+            <td>${syS}</td>
+            <td>${sdS}</td>
+          </tr>`;
+        }).join("");
+        dualMemHtml = `<div style="margin-top:14px;">
+          <div style="font-size:12.5px;font-weight:700;margin-bottom:6px;color:var(--text);">💾 访存赛道双存储延迟子项分解（片上零等待 <code>lat=0</code> vs 片外延迟 <code>lat=${delayN}</code> · 合成 <code>√(S₀·Sₙ)</code>）</div>
+          <div class="table-wrap"><table class="data-table">
+            <thead><tr><th class="left">处理器核</th><th class="center">Cache 结构</th><th>片上零等待 (lat=0)</th><th>片外延迟 (lat=${delayN})</th><th>访存合成得分</th><th>片外降速比 (delayed/ideal)</th></tr></thead>
+            <tbody>${mRows}</tbody>
+          </table></div>
+        </div>`;
+      }
+
+      const radarHtml = renderTrackRadarSvg(lb);
+      const tableHtml = `<div class="table-wrap"><table class="data-table"><thead><tr><th class="left">性能赛道</th>${headCols}</tr></thead><tbody>${bodyRows}</tbody></table></div>`;
+      body.innerHTML = (radarHtml
+        ? `<div class="track-viz-grid"><div>${radarHtml}</div><div>${tableHtml}</div></div>`
+        : tableHtml) + dualMemHtml;
       return;
     }
     const hs = DATA.hidden_perf_summary;
@@ -5794,7 +6025,10 @@ body {
     const rowsHtml = activeSingle.map(tm => {
       const tb = hTracks[tm.key];
       const pct = tb.compat_pass_rate_pct != null ? `${Number(tb.compat_pass_rate_pct).toFixed(1)}%` : "-";
-      return `<tr><td class="left"><b>${esc(tm.label)}</b></td><td>${tb.pass ?? 0}</td><td>${tb.fail ?? 0}</td><td>${tb.skip ?? 0}</td><td>${tb.total ?? 0}</td><td><b>${pct}</b></td></tr>`;
+      const dualExtra = (tm.key === "memory" && tb.dual_latency)
+        ? ` · lat=${tb.memory_delay_cycles} 通过 ${tb.delayed_pass ?? 0}/${tb.total ?? 0}${tb.slowdown_ratio ? " (降速 " + Number(tb.slowdown_ratio).toFixed(2) + "×)" : ""}`
+        : "";
+      return `<tr><td class="left"><b>${esc(tm.label)}</b><span style="font-size:11px;color:var(--text-soft);">${esc(dualExtra)}</span></td><td>${tb.pass ?? 0}</td><td>${tb.fail ?? 0}</td><td>${tb.skip ?? 0}</td><td>${tb.total ?? 0}</td><td><b>${pct}</b></td></tr>`;
     }).join("");
     body.innerHTML = `<div class="table-wrap"><table class="data-table"><thead><tr><th class="left">性能赛道</th><th>通过</th><th>失败</th><th>跳过</th><th>总计</th><th>通过率</th></tr></thead><tbody>${rowsHtml}</tbody></table></div>`;
   }
