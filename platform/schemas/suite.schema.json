@@ -27,6 +27,11 @@
       "minLength": 1,
       "description": "组合设计目的、覆盖范围与适用场景说明"
     },
+    "suite_revision": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$",
+      "description": "可选：测试组合语义版本标签（如 bench-v2.1），用于历史账本跨代防误比溯源"
+    },
     "dimensions": {
       "type": "array",
       "minItems": 1,

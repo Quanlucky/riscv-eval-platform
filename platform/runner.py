@@ -355,9 +355,10 @@ class SuiteConfig:
     estimated_wall_s: float | None = None
     gate_role: str = "none"
     dimensions: list[dict] = field(default_factory=list)
+    suite_revision: str | None = None
 
     def to_profile_dict(self, selected_count: int) -> dict:
-        return {
+        out = {
             "name": self.name,
             "display_name": self.display_name,
             "category": self.category,
@@ -365,6 +366,9 @@ class SuiteConfig:
             "gate_role": self.gate_role,
             "selected_count": selected_count,
         }
+        if self.suite_revision:
+            out["suite_revision"] = self.suite_revision
+        return out
 
 
 VIS_PUBLIC = "public"
@@ -407,6 +411,157 @@ STANDARD_MEMORY_MAP = {
 HIDDEN_ALIAS_RE = re.compile(r"^hidden_(?:perf|func)_(?:\d{2,}|[0-9a-f]{8})$")
 SCORE_DECIMAL_RE = re.compile(r"^\d+(?:\.\d{1,6})?$")
 SCORE_MAX_VALUE = 1_000_000.0
+SAFE_DEFINE_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
+SAFE_DEFINE_VAL_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+MIN_LIBC_DIR = REPO_ROOT / "bench" / "common" / "min_libc"
+
+
+def build_define_cflags(
+    defines: dict | None,
+    *,
+    skip_keys: set[str] | frozenset[str] | None = None,
+) -> list[str]:
+    """将 test.yaml build.defines 安全转换为确定性 -DKEY=VAL 编译宏参数列表。
+
+    严格校验键名与宏值白名单，拦截空格、引号、分号、命令替换等 Shell/编译器参数注入字符。
+    """
+    if not defines:
+        return []
+    if not isinstance(defines, dict):
+        raise ValueError("build.defines 必须为键值映射")
+    skipped = skip_keys or frozenset()
+    flags: list[str] = []
+    for raw_k in sorted(defines.keys(), key=lambda x: str(x)):
+        key = str(raw_k)
+        if not SAFE_DEFINE_KEY_RE.fullmatch(key):
+            raise ValueError(f"非法 build.defines 宏名: {raw_k!r}")
+        raw_v = defines[raw_k]
+        if isinstance(raw_v, bool):
+            val = "1" if raw_v else "0"
+        elif isinstance(raw_v, (int, float, str)):
+            val = str(raw_v)
+        else:
+            raise ValueError(f"非法 build.defines['{key}'] 值类型: {type(raw_v).__name__}")
+        if not SAFE_DEFINE_VAL_RE.fullmatch(val):
+            raise ValueError(f"非法 build.defines['{key}'] 宏值（含未授权字符）: {val!r}")
+        if key not in skipped:
+            flags.append(f"-D{key}={val}")
+    return flags
+
+
+def compute_min_libc_sha256(min_libc_dir: Path = MIN_LIBC_DIR) -> str | None:
+    """计算 bench/common/min_libc/ 全部源码与头文件的确定性 SHA-256 指纹。"""
+    if not min_libc_dir.is_dir():
+        return None
+    files = sorted(p for p in min_libc_dir.rglob("*") if p.is_file() and not p.is_symlink())
+    if not files:
+        return None
+    h = hashlib.sha256()
+    root_res = min_libc_dir.resolve()
+    for fp in files:
+        rel = fp.resolve().relative_to(root_res).as_posix()
+        data = fp.read_bytes()
+        h.update(f"FILE:{rel}:{len(data)}\n".encode("utf-8"))
+        h.update(data)
+        h.update(b"\n")
+    return h.hexdigest()
+
+
+def _detect_hidden_suite_version(
+    suite_cfg: SuiteConfig | None,
+    extra_dirs: list[Path] | None,
+) -> str | None:
+    if suite_cfg is not None and suite_cfg.suite_revision:
+        return suite_cfg.suite_revision
+    for ed in (extra_dirs or []):
+        suites_dir = ed / "suites"
+        if not suites_dir.is_dir():
+            continue
+        for cand_name in ("perf.yaml", "full_with_hidden.yaml"):
+            cand = suites_dir / cand_name
+            if cand.is_file():
+                try:
+                    sdoc = yaml.safe_load(cand.read_text(encoding="utf-8"))
+                except Exception:
+                    continue
+                if isinstance(sdoc, dict) and isinstance(sdoc.get("suite_revision"), str) and sdoc["suite_revision"].strip():
+                    return sdoc["suite_revision"].strip()
+    return None
+
+
+def compute_hidden_suite_fingerprint(
+    tasks: list[tuple[Path, dict]],
+    *,
+    suite_cfg: SuiteConfig | None = None,
+    extra_dirs: list[Path] | None = None,
+    min_libc_dir: Path = MIN_LIBC_DIR,
+) -> dict[str, str | None]:
+    """对参与运行的外部隐藏测试计算单向截断 SHA-256 内容指纹（16 位十六进制，不暴露任何题名或路径）。"""
+    hidden_tasks = sorted(
+        [(yp, doc) for yp, doc in tasks if str(doc.get("visibility") or VIS_PUBLIC) == VIS_HIDDEN],
+        key=lambda item: str(item[1].get("name") or ""),
+    )
+    min_libc_sha = compute_min_libc_sha256(min_libc_dir)
+    if not hidden_tasks:
+        return {
+            "hidden_suite_fingerprint": None,
+            "hidden_suite_version": None,
+            "min_libc_sha256": min_libc_sha,
+        }
+
+    h = hashlib.sha256()
+    h.update(f"HIDDEN_SUITE_FP_V1:count={len(hidden_tasks)}\n".encode("utf-8"))
+    shared_hashed: set[Path] = set()
+    for yp, doc in hidden_tasks:
+        test_dir = yp.parent.resolve()
+        parent_dir = test_dir.parent.resolve()
+        canon_doc = json.dumps(doc, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        h.update(f"YAML:{len(canon_doc)}\n".encode("utf-8"))
+        h.update(canon_doc)
+        h.update(b"\n")
+
+        # 纳入 test.yaml 声明的源码文件（允许 ../src 或 ../port 同级共享目录）
+        src_files = list((doc.get("source") or {}).get("files") or [])
+        for rel_src in sorted(str(x) for x in src_files):
+            cand = (test_dir / rel_src).resolve()
+            if (cand.is_relative_to(test_dir) or cand.is_relative_to(parent_dir)) and cand.is_file() and not cand.is_symlink():
+                data = cand.read_bytes()
+                h.update(f"SRC:{rel_src}:{len(data)}\n".encode("utf-8"))
+                h.update(data)
+                h.update(b"\n")
+
+        # 纳入目录内配套头文件 (*.h) 与同级共享移植目录 (common/port/src)
+        for hdr in sorted(p for p in test_dir.glob("*.h") if p.is_file() and not p.is_symlink()):
+            data = hdr.read_bytes()
+            h.update(f"HDR:{hdr.name}:{len(data)}\n".encode("utf-8"))
+            h.update(data)
+            h.update(b"\n")
+        for shared_sub in ("common", "port"):
+            sdir = parent_dir / shared_sub
+            if sdir.is_dir() and sdir not in shared_hashed:
+                shared_hashed.add(sdir)
+                for sfp in sorted(p for p in sdir.rglob("*") if p.is_file() and not p.is_symlink()):
+                    srel = sfp.resolve().relative_to(parent_dir).as_posix()
+                    sdata = sfp.read_bytes()
+                    h.update(f"SHARED:{srel}:{len(sdata)}\n".encode("utf-8"))
+                    h.update(sdata)
+                    h.update(b"\n")
+
+        # 纳入外部数据输入文件
+        for item in (doc.get("inputs") or []):
+            rel_in = str(item.get("file") or "")
+            inp = _resolve_within_dir(test_dir, rel_in) if rel_in else None
+            if inp is not None and inp.is_file() and not inp.is_symlink():
+                idata = inp.read_bytes()
+                h.update(f"INPUT:{rel_in}@{item.get('addr')}:{len(idata)}\n".encode("utf-8"))
+                h.update(idata)
+                h.update(b"\n")
+
+    return {
+        "hidden_suite_fingerprint": h.hexdigest()[:16],
+        "hidden_suite_version": _detect_hidden_suite_version(suite_cfg, extra_dirs),
+        "min_libc_sha256": min_libc_sha,
+    }
 
 TIER_SHORTENED = "shortened_sim"
 TIER_FORMAL = "formal_hardware"
@@ -543,6 +698,7 @@ def sanitize_result_for_output(r: TestResult, alias_name: str | None = None) -> 
         cpi=None,
         time_100mhz_us=None,
         text_bytes=None,
+        kernel_text_bytes=None,
         data_bytes=None,
         bss_bytes=None,
         score=None,
@@ -687,6 +843,7 @@ class TestResult:
     cpi: float | None = None
     time_100mhz_us: float | None = None
     text_bytes: int | None = None
+    kernel_text_bytes: int | None = None
     data_bytes: int | None = None
     bss_bytes: int | None = None
     score: str | None = None
@@ -1147,6 +1304,7 @@ def load_suite_config(suite_ref: str) -> SuiteConfig:
         estimated_wall_s=defaults.get("estimated_wall_s"),
         gate_role=defaults.get("gate_role", "none"),
         dimensions=list(doc.get("dimensions") or []),
+        suite_revision=str(doc["suite_revision"]).strip() if doc.get("suite_revision") else None,
     )
 
 
@@ -1222,6 +1380,35 @@ def parse_size_file(size_path: Path) -> tuple[int | None, int | None, int | None
         return int(parts[0]), int(parts[1]), int(parts[2])
     except ValueError:
         return None, None, None
+
+
+def parse_kernel_size_file(size_path: Path) -> int | None:
+    """解析 `size -t <kernel_objs...>` 输出，提取纯基准内核目标文件累计 `.text` 字节数（不含 crt0/运行库）。"""
+    if size_path.is_symlink() or not size_path.is_file():
+        return None
+    lines = [ln.strip() for ln in size_path.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+    if len(lines) < 2:
+        return None
+    for ln in reversed(lines[1:]):
+        if "(TOTALS)" in ln:
+            parts = ln.split()
+            if parts:
+                try:
+                    val = int(parts[0])
+                    return val if val >= 0 else None
+                except ValueError:
+                    return None
+    total = 0
+    found = False
+    for ln in lines[1:]:
+        parts = ln.split()
+        if len(parts) >= 3:
+            try:
+                total += int(parts[0])
+                found = True
+            except ValueError:
+                continue
+    return total if found and total >= 0 else None
 
 
 def _resolve_within_dir(base_dir: Path, rel_str: str) -> Path | None:
@@ -1467,6 +1654,7 @@ def run_one(
         log_path = run_dir / core_cfg.log_file
         sim_stdout_path = run_dir / "sim_stdout.txt"
         size_path = out_dir / f"{name}.size.txt"
+        kernel_size_path = out_dir / f"{name}.kernel_size.txt"
         elf_path = out_dir / f"{name}.elf"
         dump_path: Path | None = (run_dir / raw_dump_name).resolve() if raw_dump_name is not None else None
 
@@ -1509,13 +1697,20 @@ def run_one(
                 extra_list.append("-DBENCH_NO_CSR")
             elif core_cfg.instret_source == "minstret" and "-DBENCH_CSR_MINSTRET" not in extra_list:
                 extra_list.append("-DBENCH_CSR_MINSTRET")
-            if extra_list:
-                env["EXTRA_CFLAGS"] = " ".join(extra_list)
             defines = doc["build"].get("defines", {})
+            try:
+                define_flags = build_define_cflags(defines)
+            except ValueError as exc:
+                wall = round(time.monotonic() - t0, 2)
+                return _make_res(ST_FAIL_COMPILE, str(exc)[:140], wall_s=wall)
             if "ITERATIONS" in defines:
                 env["CM_ITERS"] = str(defines["ITERATIONS"])
             if "GLOBAL_SCALE_FACTOR" in defines:
                 env["EMBENCH_GSF"] = str(defines["GLOBAL_SCALE_FACTOR"])
+            if define_flags:
+                extra_list.extend(define_flags)
+            if extra_list:
+                env["EXTRA_CFLAGS"] = " ".join(extra_list)
             inputs_cfg = doc.get("inputs") or []
             if inputs_cfg:
                 load_items: list[str] = []
@@ -1597,10 +1792,12 @@ def run_one(
                 if sres.violation_kind:
                     wall = round(time.monotonic() - t0, 2)
                     text_b, data_b, bss_b = parse_size_file(size_path)
+                    ktext_b = parse_kernel_size_file(kernel_size_path)
                     return _make_res(
                         ST_FAIL_SIM,
                         (sres.violation_reason or sres.violation_kind)[:140],
                         text_bytes=text_b,
+                        kernel_text_bytes=ktext_b,
                         data_bytes=data_b,
                         bss_bytes=bss_b,
                         wall_s=wall,
@@ -1629,6 +1826,7 @@ def run_one(
             if proc_rc != 0:
                 wall = round(time.monotonic() - t0, 2)
                 text_b, data_b, bss_b = parse_size_file(size_path)
+                ktext_b = parse_kernel_size_file(kernel_size_path)
                 if not sim_stdout_path.is_symlink() and sim_stdout_path.is_file():
                     sim_out = sim_stdout_path.read_text(encoding="utf-8", errors="replace")
                     m_to = core_cfg.timeout_re.search(sim_out)
@@ -1637,6 +1835,7 @@ def run_one(
                             ST_TIMEOUT,
                             m_to.group(0),
                             text_bytes=text_b,
+                            kernel_text_bytes=ktext_b,
                             data_bytes=data_b,
                             bss_bytes=bss_b,
                             wall_s=wall,
@@ -1650,6 +1849,7 @@ def run_one(
                     ST_FAIL_SIM,
                     msg,
                     text_bytes=text_b,
+                    kernel_text_bytes=ktext_b,
                     data_bytes=data_b,
                     bss_bytes=bss_b,
                     wall_s=wall,
@@ -1657,6 +1857,7 @@ def run_one(
 
         wall = round(time.monotonic() - t0, 2)
         text_b, data_b, bss_b = parse_size_file(size_path)
+        ktext_b = parse_kernel_size_file(kernel_size_path)
 
         # 3) 检查仿真周期上限超时（sim_stdout.txt 匹配 core.yaml 声明的 timeout_regex）并提取总线/微架构计数器
         if sim_stdout_path.is_symlink() or elf_path.is_symlink():
@@ -1671,6 +1872,7 @@ def run_one(
                     ST_TIMEOUT,
                     m_to.group(0),
                     text_bytes=text_b,
+                    kernel_text_bytes=ktext_b,
                     data_bytes=data_b,
                     bss_bytes=bss_b,
                     wall_s=wall,
@@ -1750,6 +1952,7 @@ def run_one(
             cpi=cpi,
             time_100mhz_us=time_100mhz_us,
             text_bytes=text_b,
+            kernel_text_bytes=ktext_b,
             data_bytes=data_b,
             bss_bytes=bss_b,
             score=score,
@@ -2061,6 +2264,7 @@ def write_outputs(
     sandbox_cfg: SandboxConfig | None = None,
     *,
     include_hidden_rows: bool = False,
+    runtime_fingerprints: dict[str, str | None] | None = None,
 ) -> None:
     raw_results = list(results)
     alias_map = build_hidden_alias_map([(r.name, r.suite, r.visibility) for r in raw_results])
@@ -2077,6 +2281,11 @@ def write_outputs(
     hidden_summary = compute_hidden_perf_summary(raw_results)
     tier_summary = compute_tier_summary(raw_results)
     visible_results = sanitized_all if include_hidden_rows else [r for r in sanitized_all if r.visibility != VIS_HIDDEN]
+    fp_info = dict(runtime_fingerprints) if runtime_fingerprints is not None else {
+        "hidden_suite_fingerprint": None,
+        "hidden_suite_version": None,
+        "min_libc_sha256": compute_min_libc_sha256(),
+    }
     if json_path:
         json_path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
@@ -2098,6 +2307,9 @@ def write_outputs(
             "visibility_summary": vis_summary,
             "hidden_perf_summary": hidden_summary,
             "hidden_rows_omitted": bool(vis_summary["has_hidden"] and not include_hidden_rows),
+            "hidden_suite_fingerprint": fp_info.get("hidden_suite_fingerprint"),
+            "hidden_suite_version": fp_info.get("hidden_suite_version"),
+            "min_libc_sha256": fp_info.get("min_libc_sha256"),
             "tier_summary": tier_summary,
             "func_gate": gate_info,
             "rerun_summary": rerun_summary,
@@ -2751,6 +2963,7 @@ def build_comparison_report(
     sandbox_cfg: SandboxConfig | None = None,
     *,
     include_hidden_rows: bool = False,
+    runtime_fingerprints: dict[str, str | None] | None = None,
 ) -> tuple[str, dict]:
     raw_all_res = all_res
     shared_alias_map = build_hidden_alias_map(
@@ -3006,6 +3219,11 @@ def build_comparison_report(
         for cfg in cfgs
     }
 
+    fp_info = dict(runtime_fingerprints) if runtime_fingerprints is not None else {
+        "hidden_suite_fingerprint": None,
+        "hidden_suite_version": None,
+        "min_libc_sha256": compute_min_libc_sha256(),
+    }
     fairness_contract = {
         "freq_mhz": 100,
         "timing_source": "mmio_timer (TIMER_MTIME @ 0x00030000)",
@@ -3030,6 +3248,9 @@ def build_comparison_report(
         "scoring_version": SCORING_VERSION,
         "track_weights": dict(DEFAULT_TRACK_WEIGHTS),
         "memory_delay_cycles": 0,
+        "hidden_suite_fingerprint": fp_info.get("hidden_suite_fingerprint"),
+        "hidden_suite_version": fp_info.get("hidden_suite_version"),
+        "min_libc_sha256": fp_info.get("min_libc_sha256"),
         "scoring_formula": {
             "version": SCORING_VERSION,
             "track_weights": dict(DEFAULT_TRACK_WEIGHTS),
@@ -3040,7 +3261,7 @@ def build_comparison_report(
                 "二级按三赛道等权 (1/3, 1/3, 1/3) 求加权几何平均 S_overall = (S_compute * S_control * S_memory)^(1/3)，严格满足基线无关性与题数无关性，且对偏科核具温和木桶惩罚"
             ),
             "compliance_definition": "L1 核心功能合规组回归 0/1 准入硬门禁（CERTIFIED=零缺陷正式上榜；DISQUALIFIED=含功能或访存延迟失败，不占正式名次、不参与帕累托前沿），不再混入综合性能分权重",
-            "code_density_definition": "代码密度分 100 * geomean(base_text_bytes / core_text_bytes) 彻底剥离性能总分，仅作独立诊断参考列展示",
+            "code_density_definition": "代码密度分优先基于纯基准内核目标文件 (.o) 的 .text 字节数计算 100 * geomean(base_kernel_text / core_kernel_text)（剥离 crt0/运行库噪声，缺失时回退整包 ELF .text），彻底脱离性能总分仅作独立诊断参考列展示",
             "e2e_ref_definition": "端到端综合应用参考组 (e2e_ref) 仅输出聚合参考分用于交叉校验三赛道排名，不参与主榜加权",
             "coremark_disclaimer": "CoreMark/MHz 为统一 MMIO 计时下的周期级仿真估算值（标准榜统一 -O2 1 轮，极限榜可选 -Os/-O3，未达 EEMBC ≥10s 官方申报时长要求），单列参考且不参与主榜加权",
         },
@@ -3356,8 +3577,11 @@ def build_comparison_report(
             txt_ratios = []
             for bn in bench_names:
                 r0, r1 = perf_base_map[bn], m[bn]
-                if r0.status == ST_PASS and r1.status == ST_PASS and r0.text_bytes and r1.text_bytes:
-                    txt_ratios.append(r0.text_bytes / r1.text_bytes)
+                if r0.status == ST_PASS and r1.status == ST_PASS:
+                    if r0.kernel_text_bytes and r1.kernel_text_bytes:
+                        txt_ratios.append(r0.kernel_text_bytes / r1.kernel_text_bytes)
+                    elif r0.text_bytes and r1.text_bytes:
+                        txt_ratios.append(r0.text_bytes / r1.text_bytes)
             txt_gm = _geomean(txt_ratios)
             if txt_gm:
                 code_density_score = round(100.0 * txt_gm, 1)
@@ -3991,6 +4215,9 @@ def build_comparison_report(
         "perf_basis": open_perf_basis,
         "scoring_version": SCORING_VERSION,
         "memory_delay_cycles": open_mem_delay,
+        "hidden_suite_fingerprint": fp_info.get("hidden_suite_fingerprint"),
+        "hidden_suite_version": fp_info.get("hidden_suite_version"),
+        "min_libc_sha256": fp_info.get("min_libc_sha256"),
         "track_rankings": open_track_rankings,
         "certifications": cert_map,
         "has_hidden": has_hidden_any,
@@ -4031,6 +4258,7 @@ def _deserialize_result(raw: dict) -> TestResult:
         cpi=raw.get("cpi"),
         time_100mhz_us=raw.get("time_100mhz_us"),
         text_bytes=raw.get("text_bytes"),
+        kernel_text_bytes=raw.get("kernel_text_bytes"),
         data_bytes=raw.get("data_bytes"),
         bss_bytes=raw.get("bss_bytes"),
         score=raw.get("score"),
@@ -4616,6 +4844,9 @@ def main(argv: list[str] | None = None) -> int:
         tasks.append((yp, doc))
 
     tasks.sort(key=lambda item: (SUITE_ORDER.get(item[1]["suite"], 99), item[1]["name"]))
+    runtime_fingerprints = compute_hidden_suite_fingerprint(
+        tasks, suite_cfg=suite_cfg, extra_dirs=extra_dirs
+    )
 
     if suite_cfg is not None and (suite_filter or name_rx):
         print(f"[INFO] 叠加命令行过滤后剩余 {len(tasks)} 项测试")
@@ -4890,6 +5121,9 @@ def main(argv: list[str] | None = None) -> int:
             rerun_summary=rerun_summary,
             sandbox_cfg=sandbox_cfg,
             include_hidden_rows=args.include_hidden_rows,
+            runtime_fingerprints=compute_hidden_suite_fingerprint(
+                all_valid_tasks, suite_cfg=rerun_suite_cfg, extra_dirs=extra_dirs
+            ),
         )
         m_counts = {st: sum(1 for r in merged_results if r.status == st) for st in ALL_STATES}
         m_cert = evaluate_certification(merged_results, gate_info=merged_gate, include_hidden_rows=args.include_hidden_rows)
@@ -4991,6 +5225,7 @@ def main(argv: list[str] | None = None) -> int:
                     gate_info=gate_info,
                     sandbox_cfg=sandbox_cfg,
                     include_hidden_rows=args.include_hidden_rows,
+                    runtime_fingerprints=runtime_fingerprints,
                 )
                 bad = [r for r in results if r.status not in (ST_PASS, ST_SKIP)]
                 return 0 if not bad else 1
@@ -5043,6 +5278,7 @@ def main(argv: list[str] | None = None) -> int:
                 gate_info=ginfo,
                 sandbox_cfg=sandbox_cfg,
                 include_hidden_rows=args.include_hidden_rows,
+                runtime_fingerprints=runtime_fingerprints,
             )
             if args.provenance:
                 try:
@@ -5068,6 +5304,7 @@ def main(argv: list[str] | None = None) -> int:
             gate_infos=all_gates,
             sandbox_cfg=sandbox_cfg,
             include_hidden_rows=args.include_hidden_rows,
+            runtime_fingerprints=runtime_fingerprints,
         )
         print_terminal_comparison(
             cfgs, all_res, cmp_json=cmp_json, include_hidden_rows=args.include_hidden_rows
@@ -5173,6 +5410,7 @@ def main(argv: list[str] | None = None) -> int:
         gate_info=gate_info,
         sandbox_cfg=sandbox_cfg,
         include_hidden_rows=args.include_hidden_rows,
+        runtime_fingerprints=runtime_fingerprints,
     )
     if args.provenance:
         try:

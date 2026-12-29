@@ -85,6 +85,7 @@ STANDARD_ISA_CLASSES = ("RV32I", "RV32IM", "RV32IMC")
 
 COMMIT_40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+HIDDEN_FP_16_RE = re.compile(r"^[0-9a-f]{16}$")
 SNAPSHOT_ID_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{2,127}$")
 UTC_TS_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$")
 HEAD_TILDE_RE = re.compile(r"^HEAD~(\d+)$", re.IGNORECASE)
@@ -1046,6 +1047,12 @@ def _normalize_compare_snapshot(
         data.get("memory_delay_cycles") if data.get("memory_delay_cycles") is not None else fc.get("memory_delay_cycles"),
         min_val=0,
     )
+    raw_hid_fp = data.get("hidden_suite_fingerprint") or fc.get("hidden_suite_fingerprint")
+    hid_fp = str(raw_hid_fp).strip().lower() if isinstance(raw_hid_fp, str) and HIDDEN_FP_16_RE.fullmatch(raw_hid_fp.strip().lower()) else None
+    raw_hid_ver = data.get("hidden_suite_version") or fc.get("hidden_suite_version")
+    hid_ver = str(raw_hid_ver).strip()[:64] if isinstance(raw_hid_ver, str) and raw_hid_ver.strip() else None
+    raw_libc_sha = data.get("min_libc_sha256") or fc.get("min_libc_sha256")
+    libc_sha = str(raw_libc_sha).strip().lower() if isinstance(raw_libc_sha, str) and SHA256_RE.fullmatch(raw_libc_sha.strip().lower()) else None
 
     fairness = {
         "freq_mhz": _to_float_or_none(fc.get("freq_mhz"), exclusive_min=0.0) or 100,
@@ -1062,6 +1069,9 @@ def _normalize_compare_snapshot(
         "scoring_version": scoring_ver,
         "track_weights": norm_tw,
         "memory_delay_cycles": mem_delay_cyc if mem_delay_cyc is not None else 0,
+        "hidden_suite_fingerprint": hid_fp,
+        "hidden_suite_version": hid_ver,
+        "min_libc_sha256": libc_sha,
         "toolchain": {
             "gcc": str(tc.get("gcc") or ""),
             "verilator": str(tc.get("verilator") or ""),
@@ -1278,6 +1288,12 @@ def _normalize_single_snapshot(
     }
 
     single_mem_delay = _to_int_or_none(hid_perf_sum.get("memory_delay_cycles"), min_val=0)
+    raw_s_hid_fp = data.get("hidden_suite_fingerprint")
+    s_hid_fp = str(raw_s_hid_fp).strip().lower() if isinstance(raw_s_hid_fp, str) and HIDDEN_FP_16_RE.fullmatch(raw_s_hid_fp.strip().lower()) else None
+    raw_s_hid_ver = data.get("hidden_suite_version")
+    s_hid_ver = str(raw_s_hid_ver).strip()[:64] if isinstance(raw_s_hid_ver, str) and raw_s_hid_ver.strip() else None
+    raw_s_libc_sha = data.get("min_libc_sha256")
+    s_libc_sha = str(raw_s_libc_sha).strip().lower() if isinstance(raw_s_libc_sha, str) and SHA256_RE.fullmatch(raw_s_libc_sha.strip().lower()) else None
     fairness = {
         "freq_mhz": 100,
         "timing_source": "mmio_timer (TIMER_MTIME @ 0x00030000)",
@@ -1293,6 +1309,9 @@ def _normalize_single_snapshot(
         "scoring_version": "v2_hierarchical_geomean",
         "track_weights": None,
         "memory_delay_cycles": single_mem_delay if single_mem_delay is not None else 0,
+        "hidden_suite_fingerprint": s_hid_fp,
+        "hidden_suite_version": s_hid_ver,
+        "min_libc_sha256": s_libc_sha,
         "toolchain": {"gcc": "", "verilator": "", "ghdl": ""},
     }
 
@@ -2074,6 +2093,27 @@ def diff_snapshots(
     if base_mem_delay_i != target_mem_delay_i:
         comp_warnings.append(
             f"访存赛道片外延迟配置不同: memory_delay_cycles={base_mem_delay_i} vs {target_mem_delay_i}（双延迟访存口径不一致，禁止直接横比）"
+        )
+    base_fair = base_rec.get("fairness") or {}
+    target_fair = target_rec.get("fairness") or {}
+    base_hid_fp = base_fair.get("hidden_suite_fingerprint")
+    target_hid_fp = target_fair.get("hidden_suite_fingerprint")
+    both_have_hidden = bool(base_fair.get("has_hidden")) and bool(target_fair.get("has_hidden"))
+    if (base_hid_fp or target_hid_fp) and base_hid_fp != target_hid_fp and (both_have_hidden or (base_hid_fp and target_hid_fp)):
+        comp_warnings.append(
+            f"隐藏基准集内容指纹变更: {base_hid_fp or '未记录(旧版)'} vs {target_hid_fp or '未记录(旧版)'}（隐藏测试源码或配置已更新，不可直接横向比较得分）"
+        )
+    base_hid_ver = base_fair.get("hidden_suite_version")
+    target_hid_ver = target_fair.get("hidden_suite_version")
+    if base_hid_ver and target_hid_ver and base_hid_ver != target_hid_ver:
+        comp_warnings.append(
+            f"隐藏基准集版本变更: {base_hid_ver} vs {target_hid_ver}（跨版本测试集不可直接横比）"
+        )
+    base_libc_sha = base_fair.get("min_libc_sha256")
+    target_libc_sha = target_fair.get("min_libc_sha256")
+    if base_libc_sha and target_libc_sha and base_libc_sha != target_libc_sha:
+        comp_warnings.append(
+            f"裸机基础库 (min_libc) 内容变更: {str(base_libc_sha)[:12]} vs {str(target_libc_sha)[:12]}（运行时库已更新，跨版本周期不可直接横比）"
         )
 
     base_cores_map = {c["core"]: c for c in (base_rec.get("cores") or [])}

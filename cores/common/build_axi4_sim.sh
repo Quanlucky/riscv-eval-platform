@@ -560,7 +560,7 @@ FORBIDDEN_CPP_PATTERNS = (
     (re.compile(r"\bVL_(?:FOPEN|FCLOSE|FWRITE|FDISPLAY|FGETS|FSCANF|FREAD|FDUMP)_[A-Z0-9_]*\b"), "Verilog 文件 I/O 系统调用"),
     (re.compile(r"\bVL_(?:READMEM|WRITEMEM|VALUEPLUSARGS|TESTPLUSARGS)_[A-Z0-9_]*\b"), "Verilog 外部文件读写或参数注入"),
     (re.compile(r"\b(?:popen|pclose|dlopen|dlsym|fork|vfork|execve|execl|execlp|execvp|symlink|unlink|chmod|syscall)\s*\("), "危险 POSIX 宿主机系统调用"),
-    (re.compile(r"(?<!->)(?<!\.)\b(?:open|openat|creat|write|writev|dprintf|dup2|mmap)\s*\("), "危险 POSIX 文件/内存系统调用"),
+    (re.compile(r"(?<!->)(?<!\.)(?<!VerilatedVcdC::)(?<!VerilatedFstC::)\b(?:open|openat|creat|write|writev|dprintf|dup2|mmap)\s*\("), "危险 POSIX 文件/内存系统调用"),
     (re.compile(r"\b(?:asm|__asm__|__asm)\b"), "内联汇编注入"),
     (re.compile(r"(?:\bstd::|\b::)?system\s*\("), "C/C++ system() 命令执行调用"),
     (re.compile(r"\bstd::(?:ofstream|ifstream|fstream|filesystem)\b|\bfopen\s*\(|\bfreopen\s*\("), "未授权 C/C++ 文件流访问"),

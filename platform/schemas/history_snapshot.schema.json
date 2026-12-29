@@ -185,6 +185,21 @@
           "minimum": 0,
           "description": "可选：访存赛道双延迟口径的片外附加等待周期数（0=仅理想片上 SRAM；>0 如 6 表示 lat=0 与 lat=N 双延迟几何合成）"
         },
+        "hidden_suite_fingerprint": {
+          "type": ["string", "null"],
+          "pattern": "^[0-9a-f]{16}$",
+          "description": "可选：外部隐藏基准集内容单向截断 SHA-256 指纹（16 位小写十六进制，不含任何题名/路径），用于拦截跨代基准改动后的误比"
+        },
+        "hidden_suite_version": {
+          "type": ["string", "null"],
+          "maxLength": 64,
+          "description": "可选：外部隐藏套件声明的语义版本标签（如 suite_revision）"
+        },
+        "min_libc_sha256": {
+          "type": ["string", "null"],
+          "pattern": "^[0-9a-f]{64}$",
+          "description": "可选：裸机基础库 bench/common/min_libc/ 全量内容 SHA-256，用于感知运行时库升级后的跨代边界"
+        },
         "toolchain": {
           "type": "object",
           "required": ["gcc", "verilator", "ghdl"],

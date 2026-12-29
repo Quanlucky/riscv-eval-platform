@@ -2203,5 +2203,150 @@ class TestAntiCheatAndPRPolicy(unittest.TestCase):
         self.assertIn("禁止自定义 `sw/`", contrib_txt)
 
 
+class TestBuildDefinesFingerprintsAndKernelDensity(unittest.TestCase):
+    """验证 build.defines 白名单透传、隐藏基准内容指纹、纯内核代码密度与 min_libc 边界语义。"""
+
+    def test_build_define_cflags_whitelist_and_injection_block(self) -> None:
+        import sandbox  # noqa: PLC0415
+
+        flags = runner.build_define_cflags(
+            {"WARMUP_HEAT": 1, "CUSTOM_SEED": "0x1234", "FLAG_ENABLED": True, "SCALE": 2.5}
+        )
+        self.assertEqual(
+            flags,
+            ["-DCUSTOM_SEED=0x1234", "-DFLAG_ENABLED=1", "-DSCALE=2.5", "-DWARMUP_HEAT=1"],
+        )
+        # 校验全部生成的 -D 宏参数均通过 Docker 沙箱 EXTRA_CFLAGS 白名单
+        self.assertEqual(sandbox.validate_extra_cflags(" ".join(flags)), " ".join(flags))
+
+        for bad_defines in (
+            {"BAD-KEY": 1},
+            {"1INVALID": 1},
+            {"SEED": "1; rm -rf /"},
+            {"SEED": "$(id)"},
+            {"SEED": "1 2"},
+            {"SEED": "`uname`"},
+            {"SEED": "a/b"},
+        ):
+            with self.subTest(bad_defines=bad_defines):
+                with self.assertRaises(ValueError):
+                    runner.build_define_cflags(bad_defines)
+
+    def test_hidden_suite_fingerprint_deterministic_and_no_leak(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="hid_fp_ut_") as td:
+            root = Path(td)
+            tdir = root / "bench_alpha"
+            tdir.mkdir()
+            src = tdir / "bench_alpha.c"
+            src.write_text("int main(void) { return 0; }\n", encoding="utf-8")
+            doc = {
+                "schema_version": 1,
+                "name": "bench_alpha",
+                "suite": "bench",
+                "visibility": "hidden",
+                "source": {"files": ["bench_alpha.c"]},
+                "isa": {"march": "rv32imc_zicsr", "mabi": "ilp32", "requires": ["I"]},
+                "build": {"opt": "O2"},
+                "run": {"max_cycles": 100000},
+                "check": {"mode": "uart_regex", "pass_regex": "^PASS$"},
+            }
+            yp = tdir / "test.yaml"
+            yp.write_text(yaml.safe_dump(doc), encoding="utf-8")
+            suites_dir = root / "suites"
+            suites_dir.mkdir()
+            (suites_dir / "perf.yaml").write_text("suite_revision: bench-v2.1\n", encoding="utf-8")
+
+            fp1 = runner.compute_hidden_suite_fingerprint([(yp, doc)], extra_dirs=[root])
+            fp2 = runner.compute_hidden_suite_fingerprint([(yp, doc)], extra_dirs=[root])
+            self.assertEqual(fp1["hidden_suite_fingerprint"], fp2["hidden_suite_fingerprint"])
+            self.assertRegex(fp1["hidden_suite_fingerprint"] or "", r"^[0-9a-f]{16}$")
+            self.assertEqual(fp1["hidden_suite_version"], "bench-v2.1")
+            self.assertRegex(fp1["min_libc_sha256"] or "", r"^[0-9a-f]{64}$")
+            self.assertNotIn("bench_alpha", json.dumps(fp1))
+
+            # 修改源码 1 字节必须改变指纹
+            src.write_text("int main(void) { return 1; }\n", encoding="utf-8")
+            fp3 = runner.compute_hidden_suite_fingerprint([(yp, doc)], extra_dirs=[root])
+            self.assertNotEqual(fp1["hidden_suite_fingerprint"], fp3["hidden_suite_fingerprint"])
+
+    def test_parse_kernel_size_and_code_density_prefers_kernel_text_bytes(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="ksize_ut_") as td:
+            kp = Path(td) / "demo.kernel_size.txt"
+            kp.write_text(
+                "   text    data     bss     dec     hex filename\n"
+                "    412       0       0     412     19c k_part1.o\n"
+                "    588      16       4     608     260 k_part2.o\n"
+                "   1000      16       4    1020     3fc (TOTALS)\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(runner.parse_kernel_size_file(kp), 1000)
+
+        pico = runner.load_core_config("picorv32")
+        core_b = copy.deepcopy(pico)
+        core_b.name = "core_b"
+        core_b.display_name = "Core B"
+        # 两核拥有完全相同的纯内核体积 (1000 B)，但 crt0/胶水导致整包 ELF text_bytes 不同 (2000 vs 4000)
+        res_a = [
+            runner.TestResult(
+                name="bench_k1",
+                suite="bench",
+                rel_dir="bench/k1",
+                status=runner.ST_PASS,
+                cycles=10000,
+                text_bytes=2000,
+                kernel_text_bytes=1000,
+                perf_track="compute",
+            )
+        ]
+        res_b = [
+            runner.TestResult(
+                name="bench_k1",
+                suite="bench",
+                rel_dir="bench/k1",
+                status=runner.ST_PASS,
+                cycles=10000,
+                text_bytes=4000,
+                kernel_text_bytes=1000,
+                perf_track="compute",
+            )
+        ]
+        _, cmp_doc = runner.build_comparison_report([pico, core_b], [res_a, res_b])
+        lb_map = {e["core"]: e for e in cmp_doc["leaderboard"]}
+        # 优先采用纯内核 .o 体积，不受 crt0 差异干扰 -> 严格 100.0
+        self.assertEqual(lb_map["core_b"]["code_density_score"], 100.0)
+
+    def test_build_axi4_sim_cpp_regex_exempts_verilator_vcd_open_but_blocks_global_posix(self) -> None:
+        import re  # noqa: PLC0415
+
+        script_txt = (REPO_ROOT / "cores" / "common" / "build_axi4_sim.sh").read_text(encoding="utf-8")
+        m_rx = re.search(
+            r're\.compile\(r"([^"]+open\|openat[^"]+)"\)',
+            script_txt,
+        )
+        self.assertIsNotNone(m_rx, "POSIX open/write scanner regex not found in build_axi4_sim.sh")
+        rx = re.compile(m_rx.group(1))
+
+        # Verilator 5.020 生成的固定 trace 报错字符串必须放行（零误杀）
+        for safe_sample in (
+            '"\'Vtop::trace()\' shall not be called after \'VerilatedVcdC::open()\'."',
+            '"\'Vtop::trace()\' shall not be called after \'VerilatedFstC::open()\'."',
+            "stfp->open(path);",
+            "obj.write(buf, n);",
+        ):
+            with self.subTest(safe_sample=safe_sample):
+                self.assertIsNone(rx.search(safe_sample))
+
+        # 裸调用、全局命名空间 ::open/::write/::mmap 及任意未授权命名空间调用均必须持续拦截
+        for evil_sample in (
+            'open("/etc/passwd", 0);',
+            '::open("/etc/passwd", 0);',
+            '::write(1, buf, 16);',
+            '::mmap(0, 4096, 1, 2, fd, 0);',
+            'custom_ns::open("/etc/passwd", 0);',
+        ):
+            with self.subTest(evil_sample=evil_sample):
+                self.assertIsNotNone(rx.search(evil_sample))
+
+
 if __name__ == "__main__":
     unittest.main()

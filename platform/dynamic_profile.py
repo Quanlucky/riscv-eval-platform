@@ -572,13 +572,26 @@ def _collect_one_test(
             extra_list.append("-DBENCH_NO_CSR")
         elif core_cfg.instret_source == "minstret" and "-DBENCH_CSR_MINSTRET" not in extra_list:
             extra_list.append("-DBENCH_CSR_MINSTRET")
-        if extra_list:
-            env["EXTRA_CFLAGS"] = " ".join(extra_list)
         defines = doc["build"].get("defines") or {}
+        try:
+            define_flags = runner.build_define_cflags(defines)
+        except ValueError as exc:
+            return (
+                "failed",
+                {
+                    "name": display_name,
+                    "visibility": visibility,
+                    "reason": "hidden test compile error (redacted)" if (is_hidden and not include_hidden_names) else str(exc)[:140],
+                },
+            )
         if "ITERATIONS" in defines:
             env["CM_ITERS"] = str(defines["ITERATIONS"])
         if "GLOBAL_SCALE_FACTOR" in defines:
             env["EMBENCH_GSF"] = str(defines["GLOBAL_SCALE_FACTOR"])
+        if define_flags:
+            extra_list.extend(define_flags)
+        if extra_list:
+            env["EXTRA_CFLAGS"] = " ".join(extra_list)
 
         inputs_cfg = doc.get("inputs") or []
         if inputs_cfg:

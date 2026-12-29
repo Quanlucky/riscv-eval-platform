@@ -871,6 +871,50 @@ class TestHistoryPayloadAndCLI(unittest.TestCase):
             ok, checks = history.verify_history(hist, strict=False)
             self.assertTrue(ok, f"Concurrent ledger hash chain broken: {checks}")
 
+    def test_diff_warns_on_hidden_fingerprint_and_min_libc_change(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="history_fp_ut_") as tmp:
+            tdir = Path(tmp)
+            hist = tdir / "leaderboard_history.jsonl"
+            c1_doc = _make_compare_json(pico_cm_cycles=2600, include_hidden=True)
+            c1_doc["hidden_suite_fingerprint"] = "0123456789abcdef"
+            c1_doc["hidden_suite_version"] = "bench-v2.0"
+            c1_doc["min_libc_sha256"] = "a" * 64
+            c1_doc["fairness_contract"]["hidden_suite_fingerprint"] = "0123456789abcdef"
+            c1_doc["fairness_contract"]["hidden_suite_version"] = "bench-v2.0"
+            c1_doc["fairness_contract"]["min_libc_sha256"] = "a" * 64
+
+            c2_doc = _make_compare_json(pico_cm_cycles=2400, include_hidden=True)
+            c2_doc["hidden_suite_fingerprint"] = "fedcba9876543210"
+            c2_doc["hidden_suite_version"] = "bench-v2.1"
+            c2_doc["min_libc_sha256"] = "b" * 64
+            c2_doc["fairness_contract"]["hidden_suite_fingerprint"] = "fedcba9876543210"
+            c2_doc["fairness_contract"]["hidden_suite_version"] = "bench-v2.1"
+            c2_doc["fairness_contract"]["min_libc_sha256"] = "b" * 64
+
+            c1 = tdir / "c1.json"
+            c2 = tdir / "c2.json"
+            c1.write_text(json.dumps(c1_doc), encoding="utf-8")
+            c2.write_text(json.dumps(c2_doc), encoding="utf-8")
+
+            rec1, _ = history.record_snapshot(
+                c1, hist, recorded_at="2026-12-28T10:00:00Z", commit_override=COMMIT_A, label="fp-v1", require_jsonschema=True
+            )
+            rec2, _ = history.record_snapshot(
+                c2, hist, recorded_at="2026-12-29T10:00:00Z", commit_override=COMMIT_B, label="fp-v2", require_jsonschema=True
+            )
+            self.assertEqual(rec1["fairness"]["hidden_suite_fingerprint"], "0123456789abcdef")
+            self.assertEqual(rec2["fairness"]["min_libc_sha256"], "b" * 64)
+
+            ok, checks = history.verify_history(hist, strict=True)
+            self.assertTrue(ok, f"verify_history failed: {checks}")
+
+            diff = history.diff_snapshots(rec1, rec2)
+            self.assertFalse(diff["comparability"]["comparable"])
+            warns = "\n".join(diff["comparability"]["warnings"])
+            self.assertIn("隐藏基准集内容指纹变更", warns)
+            self.assertIn("隐藏基准集版本变更", warns)
+            self.assertIn("裸机基础库 (min_libc) 内容变更", warns)
+
 
 if __name__ == "__main__":
     unittest.main()
