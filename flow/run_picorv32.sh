@@ -95,14 +95,19 @@ fi
 mkdir -p "$OUT/run"
 
 # 1) 编译与链接
-rm -f "$OUT/$NAME.elf" "$OUT/$NAME.dis" "$OUT/$NAME.bin" "$OUT/$NAME.hex" "$OUT"/*.o
+rm -f "$OUT/$NAME.elf" "$OUT/$NAME.dis" "$OUT/$NAME.bin" "$OUT/$NAME.hex" "$OUT/$NAME.size.txt" "$OUT/$NAME.kernel_size.txt" "$OUT"/*.o
+KERNEL_SIZE_OBJS=()
 if [ "$IS_COREMARK" -eq 1 ]; then
   ARCH="${ARCH:-rv32imc_zicsr}"
   FLAGS_LABEL="-$OPT${CM_EXTRA:+ $CM_EXTRA}"
+  CM_DEF_FLAGS=""
+  case " $CM_EXTRA " in *" -DPERFORMANCE_RUN="*|*" -DPERFORMANCE_RUN "*) ;; *) CM_DEF_FLAGS="$CM_DEF_FLAGS -DPERFORMANCE_RUN=1" ;; esac
+  case " $CM_EXTRA " in *" -DTOTAL_DATA_SIZE="*|*" -DTOTAL_DATA_SIZE "*) ;; *) CM_DEF_FLAGS="$CM_DEF_FLAGS -DTOTAL_DATA_SIZE=2000" ;; esac
+  case " $CM_EXTRA " in *" -DITERATIONS="*|*" -DITERATIONS "*) ;; *) CM_DEF_FLAGS="$CM_DEF_FLAGS -DITERATIONS=$CM_ITERS" ;; esac
   CM_CFLAGS="-march=$ARCH -mabi=ilp32 -static -mcmodel=medany -$OPT -g \
    -fvisibility=hidden -nostdlib -nostartfiles -ffreestanding \
    -fno-tree-loop-distribute-patterns \
-   -DPERFORMANCE_RUN=1 -DTOTAL_DATA_SIZE=2000 -DITERATIONS=$CM_ITERS \
+   $CM_DEF_FLAGS \
    -DBENCH_NAME=$NAME \
    -I$PICO_SW -I$MIN_LIBC -I$CM_SRC -I$CM_PORT $CM_EXTRA"
   $CC $CM_CFLAGS -c "$PICO_SW/crt0.S" -o "$OUT/crt0.o"
@@ -118,12 +123,17 @@ if [ "$IS_COREMARK" -eq 1 ]; then
   $CC $CM_CFLAGS -Wl,--no-warn-rwx-segments -T "$PICO_SW/link.ld" \
     "$OUT/ssc.o" "$OUT/min_libc.o" "$OUT/ee_printf.o" "$OUT/core_portme.o" \
     "${CM_OBJS[@]}" "$OUT/crt0.o" -lgcc -o "$OUT/$NAME.elf"
+  KERNEL_SIZE_OBJS=("${CM_OBJS[@]}")
 elif [ "$IS_EMBENCH" -eq 1 ]; then
   ARCH="${ARCH:-rv32imc_zicsr}"
+  EM_DEF_FLAGS=""
+  case " $EXTRA_CFLAGS " in *" -DCPU_MHZ="*|*" -DCPU_MHZ "*) ;; *) EM_DEF_FLAGS="$EM_DEF_FLAGS -DCPU_MHZ=1" ;; esac
+  case " $EXTRA_CFLAGS " in *" -DGLOBAL_SCALE_FACTOR="*|*" -DGLOBAL_SCALE_FACTOR "*) ;; *) EM_DEF_FLAGS="$EM_DEF_FLAGS -DGLOBAL_SCALE_FACTOR=$EMBENCH_GSF" ;; esac
+  case " $EXTRA_CFLAGS " in *" -DWARMUP_HEAT="*|*" -DWARMUP_HEAT "*) ;; *) EM_DEF_FLAGS="$EM_DEF_FLAGS -DWARMUP_HEAT=0" ;; esac
   EM_CFLAGS="-march=$ARCH -mabi=ilp32 -static -mcmodel=medany -$OPT -g \
    -fvisibility=hidden -nostdlib -nostartfiles -ffreestanding \
    -fno-tree-loop-distribute-patterns \
-   -DCPU_MHZ=1 -DGLOBAL_SCALE_FACTOR=$EMBENCH_GSF -DWARMUP_HEAT=0 -DBENCH_NAME=$NAME \
+   $EM_DEF_FLAGS -DBENCH_NAME=$NAME \
    -I$PICO_SW -I$REPO/bench/common -I$MIN_LIBC -I$EM_COMMON -I$TEST_DIR $EXTRA_CFLAGS"
   $CC $EM_CFLAGS -c "$PICO_SW/crt0.S" -o "$OUT/crt0.o"
   $CC $EM_CFLAGS -c "$PICO_SW/simple_system_common.c" -o "$OUT/ssc.o"
@@ -144,6 +154,7 @@ elif [ "$IS_EMBENCH" -eq 1 ]; then
   $CC $EM_CFLAGS -Wl,--no-warn-rwx-segments -T "$PICO_SW/link.ld" \
     "$OUT/ssc.o" "$OUT/min_libc.o" "$OUT/beebsc.o" "$OUT/embench_main.o" \
     "${KERNEL_OBJS[@]}" "$OUT/crt0.o" -lgcc -o "$OUT/$NAME.elf"
+  KERNEL_SIZE_OBJS=("${KERNEL_OBJS[@]}")
 elif [ "$IS_RISCV_BENCH" -eq 1 ]; then
   ARCH="${ARCH:-rv32imc_zicsr}"
   RB_CFLAGS="-march=$ARCH -mabi=ilp32 -static -mcmodel=medany -$OPT -g \
@@ -168,6 +179,7 @@ elif [ "$IS_RISCV_BENCH" -eq 1 ]; then
   $CC $RB_CFLAGS -Wl,--no-warn-rwx-segments -T "$PICO_SW/link.ld" \
     "$OUT/ssc.o" "$OUT/min_libc.o" "$OUT/rb_runner.o" \
     "${KERNEL_OBJS[@]}" "$OUT/crt0.o" -lgcc -o "$OUT/$NAME.elf"
+  KERNEL_SIZE_OBJS=("${KERNEL_OBJS[@]}")
 elif [ -f "$TEST_DIR/$NAME.c" ]; then
   ARCH="${ARCH:-rv32imc_zicsr}"
   CFLAGS="-march=$ARCH -mabi=ilp32 -static -mcmodel=medany -Wall -$OPT -g \
@@ -178,6 +190,7 @@ elif [ -f "$TEST_DIR/$NAME.c" ]; then
   $CC $CFLAGS -c "$TEST_DIR/$NAME.c" -o "$OUT/$NAME.o"
   $CC $CFLAGS -Wl,--no-warn-rwx-segments -T "$PICO_SW/link.ld" \
     "$OUT/ssc.o" "$OUT/$NAME.o" "$OUT/crt0.o" -lgcc -o "$OUT/$NAME.elf"
+  KERNEL_SIZE_OBJS=("$OUT/$NAME.o")
 elif [ -f "$TEST_DIR/$NAME.S" ]; then
   # 优先 -I$PICO_SW 使用 PicoRV32 版 riscv_test.h，其余宏继续复用 $RT_ENV/test_macros.h
   ARCH="${ARCH:-rv32im_zicsr_zifencei}"
@@ -196,6 +209,9 @@ $OBJDUMP -d -M no-aliases "$OUT/$NAME.elf" > "$OUT/$NAME.dis"
 $OBJCOPY -O binary "$OUT/$NAME.elf" "$OUT/$NAME.bin"
 $OBJCOPY -O verilog "$OUT/$NAME.elf" "$OUT/$NAME.hex"
 $SIZE "$OUT/$NAME.elf" > "$OUT/$NAME.size.txt"
+if [ "${#KERNEL_SIZE_OBJS[@]}" -gt 0 ]; then
+  $SIZE -t "${KERNEL_SIZE_OBJS[@]}" > "$OUT/$NAME.kernel_size.txt"
+fi
 
 # 2) Verilator 仿真
 rm -f "$OUT/run/picorv32_sim.log" "$OUT/run/sim_stdout.txt" "$OUT/run/wave.vcd" "$OUT/run/pc_hist.txt"

@@ -56,6 +56,11 @@ adapter:my_core_soc.sv
 | **仿真停机 (`halt_addr`)** | `0x0002_0008` | 写最低位为 `1` 的非零值触发正常停机并返回退出码 `0` |
 | **硬件计时器 (`timer_base`)** | `0x0003_0000` | `0x30000`=`MTIME` 低 32 位、`0x30004`=`MTIMEH` 高 32 位（由平台 C++ 底座每拍自增，**全平台唯一权威周期计时源**，主机底座自动交叉校验上报周期防篡改） |
 
+> **带 Cache 处理器核（I-Cache / Write-Through / Write-Back D-Cache）PMA 与总线接入契约**：
+> 1. **MMIO 严格不可缓存**：`0x0002_0000`（UART/HALT/结果同步）与 `0x0003_0000`（`TIMER_MTIME`）必须配置为 **Uncached 外设区**，严禁进入 D-Cache（否则计时器采样命中缓存会被主机防作弊拦截）。
+> 2. **推荐可缓存 SRAM 边界（单比较器 512 KB 对齐）**：推荐将 **`0x0010_0000 ~ 0x0017_FFFF`**（`addr[31:19] == 13'h0002`，涵盖 192 KB 程序区 + 32 KB 栈 + 256 KB 外部输入区）设为 Cacheable，将 **`0x0018_0000 ~ 0x001F_FFFF`**（宿主机 `--dump-mem` 结果导出区）设为 Non-Cacheable / Write-Through。若 Write-Back 上游核无法拆分 1 MB SRAM 的 PMA，只需在 `core.yaml` 如实声明 `microarch.cache.policy: wb`，调度器会在 `memory_compare`/`signature` 测试停表后自动启用非缓存 MMIO 结果镜像（`0x0002_0010`/`0x0002_0014`），零改动上游 RTL 即可通过全部 L1 内存校验。
+> 3. **I-Cache 投机预取兼容**：哈佛双口底座对指令口 `i_axi` 的越界投机读返回标准 AXI4 `RRESP=DECERR`（不强杀仿真，由 CPU 自行冲刷错误路径），同时对数据口 `d_axi` 与全部 AXI4 协议违例（`A3.2.1` / `A3.4.1`）继续严格拦截。
+
 **Verilator 仿真器标准命令行参数**（复用 [`cores/common/axi4_template/`](../cores/common/axi4_template/README.md) 即可自动获得，无需手写 C++ 解析）：
 - `--bin=<prog.bin>`：加载原始二进制镜像至 `0x0010_0000`；
 - `--log=<uart.log>`：串口输出文件路径；

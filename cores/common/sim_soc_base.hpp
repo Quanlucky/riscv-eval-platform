@@ -32,14 +32,18 @@
 
 namespace riscv_eval {
 
-constexpr uint32_t kRamBase     = 0x00100000u;
-constexpr uint32_t kRamSize     = 0x00100000u;  // 1 MB
-constexpr uint32_t kSimCtrlOut  = 0x00020000u;
-constexpr uint32_t kSimCtrlHalt = 0x00020008u;
-constexpr uint32_t kTimerMtime  = 0x00030000u;
-constexpr uint32_t kTimerMtimeh = 0x00030004u;
-constexpr uint32_t kTimerCmp    = 0x00030008u;
-constexpr uint32_t kTimerCmph   = 0x0003000Cu;
+constexpr uint32_t kRamBase          = 0x00100000u;
+constexpr uint32_t kRamSize          = 0x00100000u;  // 1 MB
+constexpr uint32_t kResultRegionBase = 0x00180000u;  // 宿主机结果导出区起点（--dump-mem）
+constexpr uint32_t kResultRegionEnd  = kRamBase + kRamSize;
+constexpr uint32_t kSimCtrlOut       = 0x00020000u;
+constexpr uint32_t kSimCtrlHalt      = 0x00020008u;
+constexpr uint32_t kSimCtrlSyncAddr  = 0x00020010u;  // 非缓存 MMIO 结果区同步游标（仅限 [0x0018_0000, 0x0020_0000) 4B 对齐）
+constexpr uint32_t kSimCtrlSyncWord  = 0x00020014u;  // 非缓存 MMIO 结果区按字镜像写入（自动 +4，兼容 Write-Back D-Cache）
+constexpr uint32_t kTimerMtime       = 0x00030000u;
+constexpr uint32_t kTimerMtimeh      = 0x00030004u;
+constexpr uint32_t kTimerCmp         = 0x00030008u;
+constexpr uint32_t kTimerCmph        = 0x0003000Cu;
 
 struct DataLoadSpec {
   std::string path;
@@ -457,6 +461,45 @@ class UnifiedMemoryBus {
       }
       return true;
     }
+    if (addr == kSimCtrlSyncAddr) {
+      if (is_write) {
+        if ((wstrb & 0xFu) == 0u) {
+          return true;
+        }
+        if ((wstrb & 0xFu) != 0xFu || (wdata & 0x3u) != 0u ||
+            wdata < kResultRegionBase || wdata >= kResultRegionEnd) {
+          sync_cursor_valid_ = false;
+          return false;
+        }
+        sync_cursor_ = wdata;
+        sync_cursor_valid_ = true;
+      } else {
+        rdata = sync_cursor_valid_ ? sync_cursor_ : 0u;
+      }
+      return true;
+    }
+    if (addr == kSimCtrlSyncWord) {
+      if (is_write) {
+        if ((wstrb & 0xFu) == 0u) {
+          return true;
+        }
+        if (!sync_cursor_valid_ || sync_cursor_ < kResultRegionBase ||
+            sync_cursor_ > (kResultRegionEnd - 4u)) {
+          return false;
+        }
+        const uint32_t word_off = sync_cursor_ - kRamBase;
+        if (wstrb & 0x1u) ram_[word_off + 0] = static_cast<uint8_t>((wdata >>  0) & 0xFFu);
+        if (wstrb & 0x2u) ram_[word_off + 1] = static_cast<uint8_t>((wdata >>  8) & 0xFFu);
+        if (wstrb & 0x4u) ram_[word_off + 2] = static_cast<uint8_t>((wdata >> 16) & 0xFFu);
+        if (wstrb & 0x8u) ram_[word_off + 3] = static_cast<uint8_t>((wdata >> 24) & 0xFFu);
+        if (sync_cursor_ <= (kResultRegionEnd - 8u)) {
+          sync_cursor_ += 4u;
+        } else {
+          sync_cursor_valid_ = false;
+        }
+      }
+      return true;
+    }
     if (addr == kTimerMtime) {
       if (!is_write) {
         rdata = static_cast<uint32_t>(cycles & 0xFFFFFFFFULL);
@@ -624,6 +667,8 @@ class UnifiedMemoryBus {
   std::vector<uint64_t> mtime_tail_samples_;
   mutable std::vector<uint64_t> mtime_merged_samples_;
   mutable bool mtime_samples_dirty_ = false;
+  uint32_t sync_cursor_ = 0;
+  bool sync_cursor_valid_ = false;
   bool halted_ = false;
 };
 
