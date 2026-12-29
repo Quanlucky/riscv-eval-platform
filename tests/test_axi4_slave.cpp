@@ -526,6 +526,90 @@ static void test_boundary_4kb_fixed_len_and_head_tail_mtime() {
   std::cout << "[ OK ] test_boundary_4kb_fixed_len_and_head_tail_mtime\n";
 }
 
+static void test_wb_mmio_memsync_and_ibus_speculative_decerr() {
+  // 1) 非缓存 MMIO 结果区镜像同步 (0x0002_0010 / 0x0002_0014)：兼容 Write-Back D-Cache 停机导出
+  {
+    auto cfg = make_tmp_cfg("memsync");
+    UnifiedMemoryBus bus;
+    assert(bus.init(cfg));
+    uint32_t dummy = 0;
+
+    // 1a) 未设置游标直接写 SYNC_WORD -> 拒绝 (DECERR)
+    assert(!bus.access_data(kSimCtrlSyncWord, true, 0x11223344u, 0xFu, 1, dummy));
+
+    // 1b) 越界到程序区 (< 0x0018_0000) 或非 4B 对齐 -> 拒绝 (DECERR)
+    assert(!bus.access_data(kSimCtrlSyncAddr, true, kRamBase, 0xFu, 2, dummy));
+    assert(!bus.access_data(kSimCtrlSyncAddr, true, kResultRegionBase - 4u, 0xFu, 3, dummy));
+    assert(!bus.access_data(kSimCtrlSyncAddr, true, kResultRegionBase + 2u, 0xFu, 4, dummy));
+    assert(!bus.access_data(kSimCtrlSyncAddr, true, kResultRegionEnd, 0xFu, 5, dummy));
+
+    // 1c) 合法结果区同步：写入 0x0018_0100 连续 2 字并验证宿主机 SRAM 与 --dump-mem 一致
+    assert(bus.access_data(kSimCtrlSyncAddr, true, kResultRegionBase + 0x100u, 0xFu, 6, dummy));
+    assert(bus.access_data(kSimCtrlSyncWord, true, 0xA1B2C3D4u, 0xFu, 7, dummy));
+    assert(bus.access_data(kSimCtrlSyncWord, true, 0x55667788u, 0xFu, 8, dummy));
+    uint32_t w0 = 0, w1 = 0;
+    assert(bus.fetch_word(kResultRegionBase + 0x100u, w0) && w0 == 0xA1B2C3D4u);
+    assert(bus.fetch_word(kResultRegionBase + 0x104u, w1) && w1 == 0x55667788u);
+
+    // 1d) 到达 0x001F_FFFC 后自动失效游标，防止溢出 1 MB SRAM 末端
+    assert(bus.access_data(kSimCtrlSyncAddr, true, kResultRegionEnd - 4u, 0xFu, 9, dummy));
+    assert(bus.access_data(kSimCtrlSyncWord, true, 0xDEADBEEFu, 0xFu, 10, dummy));
+    assert(!bus.access_data(kSimCtrlSyncWord, true, 0x00000001u, 0xFu, 11, dummy));
+  }
+
+  // 2) 哈佛双口指令口 i_axi (allow_oob_read_decerr=true)：投机越界取指仅返回 DECERR 不强杀仿真，
+  //    后续合法 SRAM 取指继续成功；而非法协议违例（如非法 WRAP 长度 / 写通道断言）仍严格中止
+  {
+    auto cfg = make_tmp_cfg("ibus_spec");
+    UnifiedMemoryBus bus;
+    assert(bus.init(cfg));
+    Axi4SlavePort ibus(bus, cfg, "i_axi", true, 0xA1401111u, true, true);
+    uint64_t cyc = 0;
+
+    // 2a) 4 拍突发投机越界取指 -> tick 持续返回 true，每拍 RRESP=DECERR & RDATA=0
+    Axi4MasterSignals in{};
+    in.arvalid = 1;
+    in.arid    = 1;
+    in.araddr  = 0x00000000u;
+    in.arlen   = 3;
+    in.arsize  = 2;
+    in.arburst = kAxiBurstIncr;
+    in.rready  = 1;
+    assert(ibus.tick(in, ++cyc));
+    in.arvalid = 0;
+    for (int b = 0; b < 4; ++b) {
+      assert(!ibus.has_error());
+      assert(ibus.outputs().rvalid == 1);
+      assert(ibus.outputs().rresp == kAxiRespDecerr);
+      assert(ibus.outputs().rdata == 0u);
+      assert(ibus.outputs().rlast == (b == 3 ? 1 : 0));
+      assert(ibus.tick(in, ++cyc));
+    }
+    assert(ibus.oob_read_decerr_beats() == 4);
+    assert(ibus.outputs().arready == 1);
+
+    // 2b) 冲刷错误路径后恢复合法 SRAM 取指 -> RRESP=OKAY 且数据正确
+    in.arvalid = 1;
+    in.araddr  = kRamBase + 4u;
+    in.arlen   = 0;
+    assert(ibus.tick(in, ++cyc));
+    assert(ibus.outputs().rvalid == 1);
+    assert(ibus.outputs().rresp == kAxiRespOkay);
+    assert(ibus.outputs().rdata == 0x10000001u);
+    in.arvalid = 0;
+    assert(ibus.tick(in, ++cyc));
+
+    // 2c) 协议违例（非法 WRAP len=2）仍必须严格中止
+    in.arvalid = 1;
+    in.araddr  = kRamBase;
+    in.arlen   = 2;
+    in.arburst = kAxiBurstWrap;
+    assert(!ibus.tick(in, ++cyc));
+    assert(ibus.has_error());
+  }
+  std::cout << "[ OK ] test_wb_mmio_memsync_and_ibus_speculative_decerr\n";
+}
+
 int main() {
   test_axi4_lite_and_mmio();
   test_incr_wrap_and_rready_backpressure();
@@ -534,6 +618,7 @@ int main() {
   test_protocol_and_oob_checks();
   test_pc_hist_and_retire_trait();
   test_boundary_4kb_fixed_len_and_head_tail_mtime();
+  test_wb_mmio_memsync_and_ibus_speculative_decerr();
   std::cout << "[PASS] All Full AXI4 Slave C++17 protocol unit tests passed!\n";
   return 0;
 }

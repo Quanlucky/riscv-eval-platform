@@ -145,7 +145,8 @@ class Axi4SlavePort {
       std::string port_name = "m_axi",
       bool read_only = false,
       uint32_t channel_salt = 0,
-      bool abort_on_error = true)
+      bool abort_on_error = true,
+      bool allow_oob_read_decerr = false)
       : bus_(bus),
         rd_wait_gen_(cfg.mem_latency, cfg.mem_stall_seed, cfg.mem_stall_max, channel_salt ^ 0xA1104E01u),
         wr_wait_gen_(cfg.mem_latency, cfg.mem_stall_seed, cfg.mem_stall_max, channel_salt ^ 0xA1104E02u),
@@ -153,7 +154,8 @@ class Axi4SlavePort {
         random_backpressure_(cfg.mem_stall_seed != 0 && cfg.mem_stall_max > 0),
         port_name_(std::move(port_name)),
         read_only_(read_only),
-        abort_on_error_(abort_on_error) {
+        abort_on_error_(abort_on_error),
+        allow_oob_read_decerr_(allow_oob_read_decerr) {
     reset();
   }
 
@@ -187,6 +189,7 @@ class Axi4SlavePort {
   uint64_t stall_cycles() const { return stall_cycles_; }
   uint64_t read_beats() const { return read_beats_; }
   uint64_t write_beats() const { return write_beats_; }
+  uint64_t oob_read_decerr_beats() const { return oob_read_decerr_beats_; }
 
   // 在时钟上升沿执行一个同步节拍：先按当前端口快照采样 Master 信号，再推进状态机并更新寄存输出。
   // 返回 false 表示检测到致命协议错误或越界访问（且 abort_on_error_ == true）。
@@ -293,10 +296,15 @@ class Axi4SlavePort {
       out_.rresp = kAxiRespOkay;
     } else {
       out_.rresp = kAxiRespDecerr;
-      std::ostringstream oss;
-      oss << "Out-of-range read addr=0x" << std::hex << rd_cur_addr_
-          << " (beat=" << std::dec << static_cast<int>(rd_beat_idx_) << "/" << (static_cast<int>(rd_len_) + 1) << ")";
-      record_error(cycles, oss.str());
+      if (allow_oob_read_decerr_) {
+        // 允许指令口在投机分支/I-Cache 预取越界时按标准 AXI4 返回 DECERR 由 CPU 自行冲刷，避免误杀合法投机执行
+        ++oob_read_decerr_beats_;
+      } else {
+        std::ostringstream oss;
+        oss << "Out-of-range read addr=0x" << std::hex << rd_cur_addr_
+            << " (beat=" << std::dec << static_cast<int>(rd_beat_idx_) << "/" << (static_cast<int>(rd_len_) + 1) << ")";
+        record_error(cycles, oss.str());
+      }
     }
     ++read_beats_;
   }
@@ -517,6 +525,7 @@ class Axi4SlavePort {
   std::string port_name_;
   bool read_only_ = false;
   bool abort_on_error_ = true;
+  bool allow_oob_read_decerr_ = false;
 
   Axi4SlaveSignals out_{};
 
@@ -565,6 +574,7 @@ class Axi4SlavePort {
   uint64_t    stall_cycles_ = 0;
   uint64_t    read_beats_   = 0;
   uint64_t    write_beats_  = 0;
+  uint64_t    oob_read_decerr_beats_ = 0;
 };
 
 // 可选退休指令观测口 SFINAE 探测（retire_valid + retire_pc，纯 C++17 无 Verilator 依赖，零侵入兼容未声明该端口的所有 AXI4 核）
@@ -869,8 +879,9 @@ inline int run_axi4_dual_port_sim(
   if (!bus.init(cfg)) {
     return 1;
   }
-  Axi4SlavePort ibus_axi(bus, cfg, "i_axi", true,  0xA1401111u, true);
-  Axi4SlavePort dbus_axi(bus, cfg, "d_axi", false, 0xA1402222u, true);
+  // 指令口允许投机预取越界时返回标准 AXI4 DECERR 而不强杀仿真；数据口与所有协议违例仍严格中止
+  Axi4SlavePort ibus_axi(bus, cfg, "i_axi", true,  0xA1401111u, true, true);
+  Axi4SlavePort dbus_axi(bus, cfg, "d_axi", false, 0xA1402222u, true, false);
 
   if (cfg.has_wait_model()) {
     std::cout << "Memory wait model: fixed_extra_cycles=" << cfg.mem_latency

@@ -416,6 +416,27 @@ SAFE_DEFINE_VAL_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 MIN_LIBC_DIR = REPO_ROOT / "bench" / "common" / "min_libc"
 
 
+def needs_wb_mmio_memsync(core_cfg: CoreConfig, chk_cfg: dict | None) -> bool:
+    """判断当前核在 memory_compare/signature 测试停表后是否需要启用非缓存 MMIO 结果区镜像同步。
+
+    Write-Back（及未标明写穿的 D-Cache）核若未将 0x0018_0000~0x001F_FFFF 设为非缓存，停机瞬间脏行会滞留核内 D-Cache；
+    自动注入 -DBENCH_MMIO_MEMSYNC 可在停表后无侵入兼容宿主机 --dump-mem 校验，且不影响无 Cache / 纯 I-Cache / 写穿核。
+    """
+    if not isinstance(chk_cfg, dict) or chk_cfg.get("mode") not in ("memory_compare", "signature"):
+        return False
+    cinfo = core_cfg.cache_info or {}
+    if not cinfo.get("has_cache"):
+        return False
+    policy = str(cinfo.get("policy") or "none").lower()
+    if policy == "wb":
+        return True
+    try:
+        dc_kb = float(cinfo.get("dcache_kb") or 0)
+    except (TypeError, ValueError):
+        dc_kb = 0.0
+    return dc_kb > 0.0 and policy != "wt"
+
+
 def build_define_cflags(
     defines: dict | None,
     *,
@@ -1697,6 +1718,8 @@ def run_one(
                 extra_list.append("-DBENCH_NO_CSR")
             elif core_cfg.instret_source == "minstret" and "-DBENCH_CSR_MINSTRET" not in extra_list:
                 extra_list.append("-DBENCH_CSR_MINSTRET")
+            if needs_wb_mmio_memsync(core_cfg, chk_cfg) and "-DBENCH_MMIO_MEMSYNC" not in extra_list:
+                extra_list.append("-DBENCH_MMIO_MEMSYNC")
             defines = doc["build"].get("defines", {})
             try:
                 define_flags = build_define_cflags(defines)

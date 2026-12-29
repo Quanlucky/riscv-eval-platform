@@ -2347,6 +2347,39 @@ class TestBuildDefinesFingerprintsAndKernelDensity(unittest.TestCase):
             with self.subTest(evil_sample=evil_sample):
                 self.assertIsNotNone(rx.search(evil_sample))
 
+    def test_needs_wb_mmio_memsync_only_for_wb_or_unknown_dcache(self) -> None:
+        import sandbox  # noqa: PLC0415
+
+        base = runner.load_core_config("picorv32")
+        mem_chk = {"mode": "memory_compare"}
+        sig_chk = {"mode": "signature"}
+        uart_chk = {"mode": "uart_regex"}
+
+        # 1) 无 Cache 核 / 仅 I-Cache 核 / Write-Through 核均不注入
+        for cinfo in (
+            {"has_cache": False, "icache_kb": 0, "dcache_kb": 0, "policy": "none"},
+            {"has_cache": True, "icache_kb": 4, "dcache_kb": 0, "policy": "none"},
+            {"has_cache": True, "icache_kb": 4, "dcache_kb": 4, "policy": "wt"},
+        ):
+            cfg = copy.deepcopy(base)
+            cfg.cache_info = cinfo
+            self.assertFalse(runner.needs_wb_mmio_memsync(cfg, mem_chk))
+            self.assertFalse(runner.needs_wb_mmio_memsync(cfg, sig_chk))
+
+        # 2) Write-Back D-Cache 或未明确写穿的 D-Cache 在 memory_compare/signature 自动启用，uart_regex 不启用
+        for cinfo in (
+            {"has_cache": True, "icache_kb": 16, "dcache_kb": 16, "policy": "wb"},
+            {"has_cache": True, "icache_kb": 4, "dcache_kb": 4, "policy": "other"},
+        ):
+            cfg = copy.deepcopy(base)
+            cfg.cache_info = cinfo
+            self.assertTrue(runner.needs_wb_mmio_memsync(cfg, mem_chk))
+            self.assertTrue(runner.needs_wb_mmio_memsync(cfg, sig_chk))
+            self.assertFalse(runner.needs_wb_mmio_memsync(cfg, uart_chk))
+
+        # 3) 注入宏通过 Docker 沙箱白名单校验
+        self.assertEqual(sandbox.validate_extra_cflags("-DBENCH_MMIO_MEMSYNC"), "-DBENCH_MMIO_MEMSYNC")
+
 
 if __name__ == "__main__":
     unittest.main()
