@@ -33,4 +33,5 @@
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **YosysHQ PicoRV32** | https://github.com/YosysHQ/picorv32 | `ef203c2b0a3fb793280f5114941416c425c5b461` | **ISC** | `../_picorv32_local` (`PICORV32_DIR`) | 内置统一 AXI4 冒烟与对比基线核 (`cores/picorv32/`) |
 | **SpinalHDL VexRiscv-YQ** | https://github.com/Quanlucky/vexriscv-yq-rtl | `84bb05b84a2020981227c5341d1c6f220e4cfa04` | **MIT** | `../_vexriscv_yq_local` (`VEXRISCV_YQ_DIR`) | VexRiscv RV32IMC 声明式双口 AXI4适配。生成源版本 `baf7dc82f855eddaf5b0a20a6802c526f127e38a` |
+| **SpinalHDL VexRiscv-YQ-Cache** | https://github.com/Quanlucky/vexriscv-yq-rtl | `c061b713745287306509950df57291c87fa01ffd` | **MIT** | `../_vexriscv_yq_cache_local` (`VEXRISCV_YQ_CACHE_DIR`) | VexRiscv RV32IMC 4KB 2-way I$ + 4KB 2-way WT D$ 声明式双口 Full AXI4 适配 (`cores/vexriscv_yq_cache/`)，生成源版本 `baf7dc82f855eddaf5b0a20a6802c526f127e38a` |
 | **lowRISC Ibex** | https://github.com/lowRISC/ibex | `743aa1ac58a274d569e91814fc1b53e54ff804dd` | **Apache-2.0** | `../_ibex_yq_local` (`IBEX_YQ_DIR`) | Ibex RV32IMC declarative dual AXI4 adapter (`cores/ibex_yq/`) |
