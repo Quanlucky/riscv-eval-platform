@@ -158,6 +158,21 @@ def derive_standard_isa_class(xlen: int, extensions: set[str]) -> str:
     return f"RV{xlen}I"
 
 
+def compute_isa_cycle_scale(core_cfg: CoreConfig, doc: dict) -> float:
+    """为缺失硬件 M 扩展（软乘除 __mulsi3/__divsi3）的纯 RV32I/RV32IC 核提供声明式仿真周期超时缩放。
+
+    重要边界：仅用于放大 run.max_cycles 防止纯软件乘除触发 TIMEOUT，绝不参与缩放防作弊计时窗口比例红线。
+    """
+    if "M" in core_cfg.isa_extensions:
+        return 1.0
+    cov_dims = set((doc.get("coverage") or {}).get("dimensions") or [])
+    if doc.get("perf_track") == "compute" or "mul_div" in cov_dims:
+        return 8.0
+    if doc.get("suite") in PERF_SUITES:
+        return 2.0
+    return 1.5
+
+
 def resolve_effective_march(test_march: str, core_cfg: CoreConfig) -> str:
     """将 test.yaml 的 -march（含单字母扩展与 _z* 多字母扩展）与被测核能力求交集，防止编出核不支持的指令。"""
     m = re.match(r"^(rv(?:32|64))([a-z]+)((?:_[a-z0-9]+)*)$", test_march.strip().lower())
@@ -1863,7 +1878,8 @@ def run_one(
                 dbus_latency if dbus_latency is not None else eff_latency,
             )
             wait_scale = 1.0 + eff_max_lat + ((eff_stall_max if eff_stall_max is not None else 3) * 0.75 if eff_stall_seed > 0 else 0.0)
-            scaled_cycles = max(1, int(round(doc["run"]["max_cycles"] * core_cfg.cycle_scale * wait_scale)))
+            isa_cycle_scale = compute_isa_cycle_scale(core_cfg, doc)
+            scaled_cycles = max(1, int(round(doc["run"]["max_cycles"] * core_cfg.cycle_scale * wait_scale * isa_cycle_scale)))
             timeout_s = float(doc["run"].get("timeout_s", default_timeout_s))
 
             if use_docker_sandbox:
