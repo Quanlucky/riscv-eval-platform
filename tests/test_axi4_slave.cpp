@@ -610,6 +610,71 @@ static void test_wb_mmio_memsync_and_ibus_speculative_decerr() {
   std::cout << "[ OK ] test_wb_mmio_memsync_and_ibus_speculative_decerr\n";
 }
 
+static void test_independent_ibus_dbus_latency() {
+  // 1) 参数解析：--ibus-latency 与 --dbus-latency 独立生效，缺省继承 --mem-latency
+  {
+    SimConfig cfg;
+    char arg0[] = "sim";
+    char arg1[] = "--bin=/tmp/a.bin";
+    char arg2[] = "--mem-latency=2";
+    char arg3[] = "--ibus-latency=5";
+    char *argv[] = {arg0, arg1, arg2, arg3};
+    assert(parse_sim_args(4, argv, "def.log", cfg) == 0);
+    assert(cfg.mem_latency == 2);
+    assert(cfg.effective_ibus_latency() == 5);
+    assert(cfg.effective_dbus_latency() == 2);
+    assert(cfg.has_wait_model());
+  }
+  {
+    SimConfig cfg;
+    char arg0[] = "sim";
+    char arg1[] = "--bin=/tmp/a.bin";
+    char arg2[] = "--ibus-latency";
+    char arg3[] = "0";
+    char arg4[] = "--dbus-latency";
+    char arg5[] = "6";
+    char *argv[] = {arg0, arg1, arg2, arg3, arg4, arg5};
+    assert(parse_sim_args(6, argv, "def.log", cfg) == 0);
+    assert(cfg.mem_latency == 0);
+    assert(cfg.effective_ibus_latency() == 0);
+    assert(cfg.effective_dbus_latency() == 6);
+    assert(cfg.has_wait_model());
+  }
+
+  // 2) 双口消融：i_axi (lat=0) 零等待 vs d_axi (lat=6) 每笔 6 拍等待，精确互不干扰
+  {
+    auto cfg = make_tmp_cfg("id_lat", 0, 0, 0);
+    cfg.ibus_latency = 0;
+    cfg.dbus_latency = 6;
+    UnifiedMemoryBus bus;
+    assert(bus.init(cfg));
+    Axi4SlavePort ibus(bus, cfg, "i_axi", true,  0xA1401111u, true, true,  static_cast<int32_t>(cfg.effective_ibus_latency()));
+    Axi4SlavePort dbus(bus, cfg, "d_axi", false, 0xA1402222u, true, false, static_cast<int32_t>(cfg.effective_dbus_latency()));
+    uint64_t cyc_i = 0, cyc_d = 0;
+    for (uint32_t i = 0; i < 8; ++i) {
+      Axi4MasterSignals in{};
+      in.arvalid = 1;
+      in.araddr  = kRamBase + i * 4u;
+      in.rready  = 1;
+      assert(ibus.tick(in, ++cyc_i));
+      in.arvalid = 0;
+      while (!ibus.outputs().rvalid) assert(ibus.tick(in, ++cyc_i));
+      assert(ibus.outputs().rdata == 0x10000000u + i);
+      assert(ibus.tick(in, ++cyc_i));
+
+      in.arvalid = 1;
+      assert(dbus.tick(in, ++cyc_d));
+      in.arvalid = 0;
+      while (!dbus.outputs().rvalid) assert(dbus.tick(in, ++cyc_d));
+      assert(dbus.outputs().rdata == 0x10000000u + i);
+      assert(dbus.tick(in, ++cyc_d));
+    }
+    assert(ibus.stall_cycles() == 0);
+    assert(dbus.stall_cycles() == 8 * 6);
+  }
+  std::cout << "[ OK ] test_independent_ibus_dbus_latency\n";
+}
+
 int main() {
   test_axi4_lite_and_mmio();
   test_incr_wrap_and_rready_backpressure();
@@ -619,6 +684,7 @@ int main() {
   test_pc_hist_and_retire_trait();
   test_boundary_4kb_fixed_len_and_head_tail_mtime();
   test_wb_mmio_memsync_and_ibus_speculative_decerr();
+  test_independent_ibus_dbus_latency();
   std::cout << "[PASS] All Full AXI4 Slave C++17 protocol unit tests passed!\n";
   return 0;
 }

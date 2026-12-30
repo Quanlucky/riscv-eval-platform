@@ -411,6 +411,33 @@ def render_scorecard(
                 f"- 片上零等待 (`lat=0`)：{id_sc} · 片外延迟 (`lat={d_cyc}`)：{dl_sc} · 几何合成访存分：{sy_sc} · 片外降速敏感度 (`delayed/ideal`)：{sd_rt}",
             ])
 
+        de_track = cmp_doc.get("dual_env_cache_track")
+        if isinstance(de_track, dict) and de_track.get("entries"):
+            ce_delay = de_track.get("memory_delay_cycles") or mem_delay_cycles or 6
+            lines.extend([
+                "",
+                f"#### 🧭 片上 vs 片外 / 缓存效益独立双环境分榜（共 {de_track.get('total', 0)} 项 · 独立展示不改变三赛道主榜权重）",
+                "",
+                f"| 处理器核 | Cache | 片上 (`lat=0`) | 片外 (`lat={ce_delay}`) | 名次变化 | 保持率 | 总线停顿归因 (`i_axi` / `d_axi`) |",
+                "| :--- | :---: | ---: | ---: | :---: | ---: | :--- |",
+            ])
+            for ce in de_track["entries"]:
+                mark_ce = " 👈" if ce.get("core") == target_core else ""
+                i_cell = f"**{ce['ideal_score']:.1f}**" + (f" (#{ce['ideal_rank']})" if ce.get("ideal_rank") else "") if ce.get("ideal_score") is not None else "-"
+                d_cell = f"**{ce['delayed_score']:.1f}**" + (f" (#{ce['delayed_rank']})" if ce.get("delayed_rank") else "") if ce.get("delayed_score") is not None else "-"
+                rd = ce.get("rank_delta")
+                rd_cell = (f"⬆️ +{rd}" if rd > 0 else (f"⬇️ {rd}" if rd < 0 else "➖ 0")) if rd is not None else "-"
+                ret_cell = f"**{ce['retention_pct']:.1f}%**" if ce.get("retention_pct") is not None else "-"
+                if ce.get("ibus_stall_share_pct") is not None and ce.get("dbus_stall_share_pct") is not None:
+                    st_cell = f"`i_axi` {ce['ibus_stall_share_pct']:.1f}% / `d_axi` {ce['dbus_stall_share_pct']:.1f}%"
+                elif ce.get("delayed_bus_wait_cycles") is not None:
+                    st_cell = f"单口总线 (`{ce['delayed_bus_wait_cycles']:,}`)"
+                else:
+                    st_cell = "-"
+                lines.append(
+                    f"| `{ce.get('core')}`{mark_ce} | {_sanitize_md_inline(ce.get('cache_label', '无 Cache'), 32)} | {i_cell} | {d_cell} | {rd_cell} | {ret_cell} | {st_cell} |"
+                )
+
         if len(scored_tracks) >= 2:
             scored_tracks.sort(key=lambda x: x[0], reverse=True)
             best_t = scored_tracks[0]

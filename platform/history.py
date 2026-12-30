@@ -912,6 +912,21 @@ def _normalize_compare_snapshot(
                 "slowdown_ratio": _to_float_or_none(mem_td.get("slowdown_ratio"), exclusive_min=0.0, digits=3),
             }
 
+        de_raw = lb.get("dual_env_cache") if isinstance(lb.get("dual_env_cache"), dict) else None
+        dual_env_sub: dict[str, Any] | None = None
+        if isinstance(de_raw, dict):
+            dual_env_sub = {
+                "delay_cycles": _to_int_or_none(de_raw.get("memory_delay_cycles"), min_val=0),
+                "ideal_score": _to_float_or_none(de_raw.get("ideal_score"), min_val=0.0, digits=2),
+                "ideal_rank": _to_int_or_none(de_raw.get("ideal_rank"), min_val=1),
+                "delayed_score": _to_float_or_none(de_raw.get("delayed_score"), min_val=0.0, digits=2),
+                "delayed_rank": _to_int_or_none(de_raw.get("delayed_rank"), min_val=1),
+                "retention_pct": _to_float_or_none(de_raw.get("retention_pct"), min_val=0.0, digits=1),
+                "slowdown_ratio": _to_float_or_none(de_raw.get("slowdown_ratio"), exclusive_min=0.0, digits=3),
+                "ibus_stall_share_pct": _to_float_or_none(de_raw.get("ibus_stall_share_pct"), min_val=0.0, max_val=100.0, digits=1),
+                "dbus_stall_share_pct": _to_float_or_none(de_raw.get("dbus_stall_share_pct"), min_val=0.0, max_val=100.0, digits=1),
+            }
+
         core_summaries.append({
             "core": cn,
             "display_name": str(lb.get("display_name") or ymeta.get("display_name") or cn),
@@ -937,6 +952,7 @@ def _normalize_compare_snapshot(
             "perf_score": _to_float_or_none(lb.get("perf_score"), min_val=0.0, digits=2),
             "perf_track_scores": _normalize_perf_track_scores(lb.get("perf_track_scores")),
             "memory_sub_scores": mem_sub,
+            "dual_env_cache": dual_env_sub,
             "pareto_optimal": lb.get("pareto_optimal") if isinstance(lb.get("pareto_optimal"), bool) else None,
             "min_track_score": _to_float_or_none(lb.get("min_track_score"), min_val=0.0, digits=2),
             "balance_ratio": _to_float_or_none(lb.get("balance_ratio"), min_val=0.0, max_val=1.0, digits=3),

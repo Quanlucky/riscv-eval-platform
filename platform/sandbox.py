@@ -133,6 +133,8 @@ ALLOWED_PASSTHROUGH_ENV_KEYS = (
     "CORE_NAME",
     "CORE_LOG_FILE",
     "MEM_LATENCY",
+    "IBUS_LATENCY",
+    "DBUS_LATENCY",
     "MEM_STALL_SEED",
     "MEM_STALL_MAX",
 )
@@ -180,6 +182,8 @@ FORBIDDEN_CORE_ENV_KEYS = frozenset({
     "CM_ITERS",
     "EMBENCH_GSF",
     "MEM_LATENCY",
+    "IBUS_LATENCY",
+    "DBUS_LATENCY",
     "MEM_STALL_SEED",
     "MEM_STALL_MAX",
 })
@@ -520,6 +524,70 @@ def _workspace_git_mask_args(repo_root: Path, docker_bin: str = DEFAULT_DOCKER_B
     return []
 
 
+def _test_expected_mask_args(
+    test_res: Path,
+    container_test_dir: str,
+    *,
+    masked_rel_paths: tuple[str, ...] | list[str] = (),
+    empty_mask_file: Path | None = None,
+    docker_bin: str = DEFAULT_DOCKER_BIN,
+) -> tuple[list[str], list[Path]]:
+    """物理遮蔽测试目录内的参考答案目录 (`expected/`) 与 `check.expected_file`/`signature_ref`，
+    防止沙箱容器内进程读取宿主机黄金参考答案。
+
+    返回 (docker_args, masked_host_paths)，后者供 LOAD_DATA 校验拒绝引用任何被遮蔽路径。
+    """
+    args: list[str] = []
+    masked_dirs: list[Path] = []
+    masked_paths: list[Path] = []
+    seen_cpaths: set[str] = set()
+
+    exp_dir = test_res / "expected"
+    if exp_dir.is_symlink():
+        raise ValueError(f"安全红线：禁止测试参考答案目录 expected 为符号链接: {exp_dir}")
+    if exp_dir.is_dir():
+        exp_res = exp_dir.resolve()
+        c_exp = f"{container_test_dir}/expected"
+        args.append(f"--tmpfs={c_exp}:ro,nosuid,nodev,mode=0555,size=1m")
+        masked_dirs.append(exp_res)
+        masked_paths.append(exp_res)
+        seen_cpaths.add(c_exp)
+
+    for raw_rel in masked_rel_paths:
+        rel = str(raw_rel or "").strip()
+        if not rel:
+            continue
+        raw_target = test_res / rel
+        if raw_target.is_symlink():
+            raise ValueError(f"安全红线：禁止参考答案文件为符号链接: {rel}")
+        target_res = raw_target.resolve()
+        if not _is_relative_to(target_res, test_res) or target_res == test_res:
+            raise ValueError(f"安全红线：参考答案路径越界，必须位于测试目录内: {rel}")
+        masked_paths.append(target_res)
+        if any(_is_relative_to(target_res, md) for md in masked_dirs):
+            continue
+        rel_posix = _rel_posix(target_res, test_res)
+        c_target = f"{container_test_dir}/{rel_posix}"
+        if c_target in seen_cpaths:
+            continue
+        if target_res.is_dir():
+            args.append(f"--tmpfs={c_target}:ro,nosuid,nodev,mode=0555,size=1m")
+            masked_dirs.append(target_res)
+            seen_cpaths.add(c_target)
+        elif target_res.exists():
+            if empty_mask_file is not None:
+                args.extend(["-v", _container_mount_arg(empty_mask_file, c_target, readonly=True, docker_bin=docker_bin)])
+                seen_cpaths.add(c_target)
+            elif not _is_windows_docker_cli(docker_bin) and Path("/dev/null").exists():
+                args.extend(["-v", f"/dev/null:{c_target}:ro"])
+                seen_cpaths.add(c_target)
+            else:
+                raise ValueError(
+                    f"安全红线：当前环境无法遮蔽顶层参考答案文件 '{rel}'，请将其放入 expected/ 目录或提供 empty_mask_file"
+                )
+    return args, masked_paths
+
+
 def build_docker_test_cmd(
     *,
     cfg: SandboxConfig,
@@ -534,6 +602,8 @@ def build_docker_test_cmd(
     exec_env: dict[str, str],
     container_name: str | None = None,
     stage_out_dir: Path | None = None,
+    masked_rel_paths: tuple[str, ...] | list[str] = (),
+    empty_mask_file: Path | None = None,
 ) -> tuple[list[str], str]:
     """构造单测在 Docker 沙箱内执行的完整命令列表与容器名。
 
@@ -647,6 +717,14 @@ def build_docker_test_cmd(
     for ck, cv in safe_core_env.items():
         container_env[ck] = cv
 
+    expected_mask_args, masked_host_paths = _test_expected_mask_args(
+        test_res,
+        container_test_dir,
+        masked_rel_paths=masked_rel_paths,
+        empty_mask_file=empty_mask_file,
+        docker_bin=eff_docker_bin,
+    )
+
     # 5) 路径重写：LOAD_DATA / DUMP_MEM / WAVE_FILE
     extra_input_idx = 0
     raw_load_data = exec_env.get("LOAD_DATA", "")
@@ -658,6 +736,8 @@ def build_docker_test_cmd(
                 continue
             p_str, addr_str = item.rsplit("@", 1)
             hp = Path(p_str).resolve()
+            if any(_is_relative_to(hp, mp) for mp in masked_host_paths):
+                raise ValueError(f"安全红线：LOAD_DATA 禁止引用参考答案目录或文件: {hp.name}")
             if _is_relative_to(hp, repo_res):
                 cp = f"/workspace/{_rel_posix(hp, repo_res)}"
             elif ext_test_mounted and _is_relative_to(hp, test_res):
@@ -740,6 +820,7 @@ def build_docker_test_cmd(
         cmd.extend(["-v", m])
         if m.endswith(":/workspace:ro"):
             cmd.extend(_workspace_git_mask_args(repo_res, docker_bin=eff_docker_bin))
+    cmd.extend(expected_mask_args)
     for ek, ev in sorted(container_env.items()):
         cmd.extend(["-e", f"{ek}={ev}"])
 
@@ -965,6 +1046,7 @@ def run_test_in_docker_sandbox(
     core_env: dict[str, str],
     exec_env: dict[str, str],
     timeout_s: float,
+    masked_rel_paths: tuple[str, ...] | list[str] = (),
 ) -> SandboxExecResult:
     """高层入口：在 Docker 断网限额沙箱中执行单个 RISC-V 评测用例（单测独占 /out 暂存与防符号链接收割）。"""
     eff_docker_bin = resolve_effective_docker_bin(cfg.docker_bin)
@@ -972,7 +1054,11 @@ def run_test_in_docker_sandbox(
     max_out_bytes = cfg.disk_mb * 1024 * 1024
 
     with tempfile.TemporaryDirectory(prefix=f".sbx_out_{test_name}_", dir=tmp_parent) as stage_td:
-        stage_dir = Path(stage_td).resolve()
+        td_root = Path(stage_td).resolve()
+        stage_dir = td_root / "out"
+        stage_dir.mkdir(parents=True, exist_ok=True)
+        empty_mask_file = td_root / ".empty_mask"
+        empty_mask_file.write_bytes(b"")
         cmd, cname = build_docker_test_cmd(
             cfg=cfg,
             repo_root=repo_root,
@@ -985,6 +1071,8 @@ def run_test_in_docker_sandbox(
             core_env=core_env,
             exec_env=exec_env,
             stage_out_dir=stage_dir,
+            masked_rel_paths=masked_rel_paths,
+            empty_mask_file=empty_mask_file,
         )
         res = execute_docker_command(cmd, cname, cmd[0], timeout_s)
         if not res.timed_out:

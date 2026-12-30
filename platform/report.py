@@ -1191,6 +1191,7 @@ def build_report_payload(
             "perf_basis": data.get("perf_basis"),
             "scoring_version": data.get("scoring_version") or (data.get("fairness_contract") or {}).get("scoring_version"),
             "memory_delay_cycles": data.get("memory_delay_cycles") or (data.get("fairness_contract") or {}).get("memory_delay_cycles") or 0,
+            "dual_env_cache_track": data.get("dual_env_cache_track"),
             "track_rankings": data.get("track_rankings"),
             "suite_profile": data.get("suite_profile"),
             "certifications": data.get("certifications"),
@@ -6007,17 +6008,65 @@ body {
         </div>`;
       }
 
+      let dualEnvHtml = "";
+      const deTrack = DATA.dual_env_cache_track;
+      if (deTrack && Array.isArray(deTrack.entries) && deTrack.entries.length) {
+        const deDelay = deTrack.memory_delay_cycles || DATA.memory_delay_cycles || 6;
+        const deRows = deTrack.entries.map(ce => {
+          const iSc = ce.ideal_score != null ? `<b>${Number(ce.ideal_score).toFixed(1)}</b>${ce.ideal_rank ? ` <span style="color:var(--text-soft);font-size:11px;">#${ce.ideal_rank}</span>` : ""}` : "-";
+          const dSc = ce.delayed_score != null ? `<b style="color:${CORE_COLOR[ce.core] || "var(--accent)"};">${Number(ce.delayed_score).toFixed(1)}</b>${ce.delayed_rank ? ` <span style="color:var(--text-soft);font-size:11px;">#${ce.delayed_rank}</span>` : ""}` : "-";
+          const rd = ce.rank_delta;
+          const rdHtml = rd != null
+            ? (rd > 0 ? `<span style="color:#16a34a;font-weight:700;">▲ +${rd}</span>` : (rd < 0 ? `<span style="color:#dc2626;font-weight:700;">▼ ${rd}</span>` : `<span style="color:var(--text-soft);">— 0</span>`))
+            : "-";
+          const retHtml = ce.retention_pct != null ? `<b>${Number(ce.retention_pct).toFixed(1)}%</b>` : "-";
+          const sdHtml = ce.slowdown_ratio != null ? `${Number(ce.slowdown_ratio).toFixed(2)}×` : "-";
+          let stallHtml = "-";
+          if (ce.ibus_stall_share_pct != null && ce.dbus_stall_share_pct != null) {
+            const ip = Number(ce.ibus_stall_share_pct).toFixed(1);
+            const dp = Number(ce.dbus_stall_share_pct).toFixed(1);
+            stallHtml = `<div style="min-width:165px;">
+              <div style="display:flex;height:8px;border-radius:4px;overflow:hidden;background:var(--border);margin-bottom:3px;">
+                <div style="width:${ip}%;background:#3b82f6;" title="i_axi 取指停顿 ${ip}%"></div>
+                <div style="width:${dp}%;background:#f59e0b;" title="d_axi 数据停顿 ${dp}%"></div>
+              </div>
+              <span style="font-size:11px;color:var(--text-soft);">取指 <b>${ip}%</b> · 数据 <b>${dp}%</b></span>
+            </div>`;
+          } else if (ce.delayed_bus_wait_cycles != null) {
+            stallHtml = `<span style="font-size:11px;color:var(--text-soft);">单口统一总线 (${Number(ce.delayed_bus_wait_cycles).toLocaleString()} 拍)</span>`;
+          }
+          return `<tr>
+            <td class="left"><span class="core-dot" style="background:${CORE_COLOR[ce.core] || "#64748b"};"></span><b>${esc(ce.core)}</b></td>
+            <td class="center">${renderCacheBadge(ce)}</td>
+            <td>${iSc}</td>
+            <td>${dSc}</td>
+            <td class="center">${rdHtml}</td>
+            <td>${retHtml}</td>
+            <td>${sdHtml}</td>
+            <td class="left">${stallHtml}</td>
+          </tr>`;
+        }).join("");
+        dualEnvHtml = `<div style="margin-top:16px;">
+          <div style="font-size:12.5px;font-weight:700;margin-bottom:6px;color:var(--text);">🧭 片上 vs 片外 / 缓存效益独立双环境分榜（共 ${Number(deTrack.total || 0)} 项 · 独立展示不改变三赛道主榜权重）</div>
+          <div class="table-wrap"><table class="data-table">
+            <thead><tr><th class="left">处理器核</th><th class="center">Cache 结构</th><th>片上零等待 (lat=0)</th><th>片外主存 (lat=${deDelay})</th><th class="center">名次反转 Δ</th><th>性能保持率</th><th>片外降速比</th><th class="left">总线停顿归因 (i_axi / d_axi)</th></tr></thead>
+            <tbody>${deRows}</tbody>
+          </table></div>
+        </div>`;
+      }
+
       const radarHtml = renderTrackRadarSvg(lb);
       const tableHtml = `<div class="table-wrap"><table class="data-table"><thead><tr><th class="left">性能赛道</th>${headCols}</tr></thead><tbody>${bodyRows}</tbody></table></div>`;
       body.innerHTML = (radarHtml
         ? `<div class="track-viz-grid"><div>${radarHtml}</div><div>${tableHtml}</div></div>`
-        : tableHtml) + dualMemHtml;
+        : tableHtml) + dualMemHtml + dualEnvHtml;
       return;
     }
     const hs = DATA.hidden_perf_summary;
     const hTracks = hs?.tracks || {};
     const activeSingle = trackMeta.filter(tm => (hTracks[tm.key]?.total || 0) > 0);
-    if (!activeSingle.length) {
+    const ceSingle = hs?.dual_env_cache_summary;
+    if (!activeSingle.length && !ceSingle) {
       card.style.display = "none";
       return;
     }
@@ -6030,7 +6079,14 @@ body {
         : "";
       return `<tr><td class="left"><b>${esc(tm.label)}</b><span style="font-size:11px;color:var(--text-soft);">${esc(dualExtra)}</span></td><td>${tb.pass ?? 0}</td><td>${tb.fail ?? 0}</td><td>${tb.skip ?? 0}</td><td>${tb.total ?? 0}</td><td><b>${pct}</b></td></tr>`;
     }).join("");
-    body.innerHTML = `<div class="table-wrap"><table class="data-table"><thead><tr><th class="left">性能赛道</th><th>通过</th><th>失败</th><th>跳过</th><th>总计</th><th>通过率</th></tr></thead><tbody>${rowsHtml}</tbody></table></div>`;
+    let ceSingleHtml = "";
+    if (ceSingle) {
+      const stallTxt = (ceSingle.ibus_stall_share_pct != null && ceSingle.dbus_stall_share_pct != null)
+        ? ` · 停顿归因: 取指 i_axi ${Number(ceSingle.ibus_stall_share_pct).toFixed(1)}% / 数据 d_axi ${Number(ceSingle.dbus_stall_share_pct).toFixed(1)}%`
+        : (ceSingle.delayed_bus_wait_cycles != null ? ` · 单口总线停顿 ${Number(ceSingle.delayed_bus_wait_cycles).toLocaleString()} 拍` : "");
+      ceSingleHtml = `<div style="margin-top:12px;font-size:12px;color:var(--text-soft);">🧭 <b>独立双环境缓存赛道</b>（共 ${ceSingle.total ?? 0} 项 · <code>lat=0</code> vs <code>lat=${ceSingle.memory_delay_cycles ?? 6}</code>）：片外通过 <b>${ceSingle.delayed_pass ?? 0}/${ceSingle.total ?? 0}</b> · 性能保持率 <b>${ceSingle.retention_pct != null ? Number(ceSingle.retention_pct).toFixed(1) + "%" : "-"}</b>（降速 ${ceSingle.slowdown_ratio != null ? Number(ceSingle.slowdown_ratio).toFixed(2) + "×" : "-"}）${esc(stallTxt)}</div>`;
+    }
+    body.innerHTML = `<div class="table-wrap"><table class="data-table"><thead><tr><th class="left">性能赛道</th><th>通过</th><th>失败</th><th>跳过</th><th>总计</th><th>通过率</th></tr></thead><tbody>${rowsHtml}</tbody></table></div>` + ceSingleHtml;
   }
 
   // Initial render

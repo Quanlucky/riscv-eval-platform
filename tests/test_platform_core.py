@@ -317,6 +317,8 @@ class TestRunnerCoreLogic(unittest.TestCase):
         pico_out = "Executed cycles: 123456\nBus stall cycles: total=548100\n"
         c1 = runner.parse_sim_microarch_counters(pico_out)
         self.assertEqual(c1["bus_wait_cycles"], 548100)
+        self.assertIsNone(c1["ibus_stall_cycles"])
+        self.assertIsNone(c1["dbus_stall_cycles"])
         self.assertIsNone(c1["stall_cycles"])
         self.assertIsNone(c1["flush_events"])
 
@@ -328,11 +330,22 @@ class TestRunnerCoreLogic(unittest.TestCase):
         )
         c2 = runner.parse_sim_microarch_counters(vex_out)
         self.assertEqual(c2["bus_wait_cycles"], 200)
+        self.assertEqual(c2["ibus_stall_cycles"], 120)
+        self.assertEqual(c2["dbus_stall_cycles"], 80)
         self.assertEqual(c2["stall_cycles"], 45)
         self.assertEqual(c2["flush_events"], 12)
 
         c3 = runner.parse_sim_microarch_counters("Executed cycles: 100\n")
-        self.assertEqual(c3, {"bus_wait_cycles": None, "stall_cycles": None, "flush_events": None})
+        self.assertEqual(
+            c3,
+            {
+                "bus_wait_cycles": None,
+                "ibus_stall_cycles": None,
+                "dbus_stall_cycles": None,
+                "stall_cycles": None,
+                "flush_events": None,
+            },
+        )
 
     def test_deserialize_result_backward_compat(self) -> None:
         legacy_raw = {

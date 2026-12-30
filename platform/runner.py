@@ -725,14 +725,19 @@ def sanitize_result_for_output(r: TestResult, alias_name: str | None = None) -> 
         score=None,
         wall_s=0.0,
         bus_wait_cycles=None,
+        ibus_stall_cycles=None,
+        dbus_stall_cycles=None,
         stall_cycles=None,
         flush_events=None,
         visibility=VIS_HIDDEN,
         benchmark_tier=r.benchmark_tier,
         perf_track=r.perf_track,
+        dual_env_cache_track=r.dual_env_cache_track,
         delayed_cycles=None,
         delayed_status=r.delayed_status,
         delayed_bus_wait_cycles=None,
+        delayed_ibus_stall_cycles=None,
+        delayed_dbus_stall_cycles=None,
         memory_delay_cycles=r.memory_delay_cycles,
     )
 
@@ -843,12 +848,47 @@ def compute_hidden_perf_summary(results: list[TestResult]) -> dict:
 
     overall = _bucket(hid)
     mem_delay_vals = sorted({r.memory_delay_cycles for r in hid if r.memory_delay_cycles and r.memory_delay_cycles > 0})
+    cache_env_items = [r for r in hid if r.suite in PERF_SUITES and r.dual_env_cache_track]
+    cache_env_summary: dict[str, Any] | None = None
+    if cache_env_items:
+        ce_delayed = [r for r in cache_env_items if r.memory_delay_cycles and r.memory_delay_cycles > 0]
+        if ce_delayed:
+            ce_delay_n = ce_delayed[0].memory_delay_cycles
+            ce_b = _bucket(cache_env_items)
+            ce_d_pass = sum(1 for r in ce_delayed if r.delayed_status == ST_PASS)
+            ce_d_fail = sum(1 for r in ce_delayed if r.delayed_status in FAIL_STATES)
+            ce_sd_ratios = [
+                r.delayed_cycles / r.cycles
+                for r in ce_delayed
+                if r.status == ST_PASS and r.delayed_status == ST_PASS and r.cycles and r.delayed_cycles
+            ]
+            ce_sd_gm = _geomean(ce_sd_ratios)
+            ibus_vals = [r.delayed_ibus_stall_cycles for r in ce_delayed if r.delayed_status == ST_PASS and r.delayed_ibus_stall_cycles is not None]
+            dbus_vals = [r.delayed_dbus_stall_cycles for r in ce_delayed if r.delayed_status == ST_PASS and r.delayed_dbus_stall_cycles is not None]
+            bus_vals = [r.delayed_bus_wait_cycles for r in ce_delayed if r.delayed_status == ST_PASS and r.delayed_bus_wait_cycles is not None]
+            ibus_sum = sum(ibus_vals) if ibus_vals else None
+            dbus_sum = sum(dbus_vals) if dbus_vals else None
+            id_tot = (ibus_sum + dbus_sum) if (ibus_sum is not None and dbus_sum is not None) else 0
+            cache_env_summary = {
+                **ce_b,
+                "memory_delay_cycles": ce_delay_n,
+                "delayed_pass": ce_d_pass,
+                "delayed_fail": ce_d_fail,
+                "slowdown_ratio": round(ce_sd_gm, 3) if ce_sd_gm else None,
+                "retention_pct": round(100.0 / ce_sd_gm, 1) if (ce_sd_gm and ce_sd_gm > 0) else None,
+                "delayed_bus_wait_cycles": sum(bus_vals) if bus_vals else None,
+                "delayed_ibus_stall_cycles": ibus_sum,
+                "delayed_dbus_stall_cycles": dbus_sum,
+                "ibus_stall_share_pct": round(100.0 * ibus_sum / id_tot, 1) if id_tot > 0 else None,
+                "dbus_stall_share_pct": round(100.0 * dbus_sum / id_tot, 1) if id_tot > 0 else None,
+            }
     return {
         "has_hidden": True,
         **overall,
         "memory_delay_cycles": mem_delay_vals[0] if mem_delay_vals else 0,
         "tracks": tracks,
         "failed_tracks": failed_tracks,
+        "dual_env_cache_summary": cache_env_summary,
     }
 
 
@@ -870,14 +910,19 @@ class TestResult:
     score: str | None = None
     wall_s: float = 0.0
     bus_wait_cycles: int | None = None
+    ibus_stall_cycles: int | None = None
+    dbus_stall_cycles: int | None = None
     stall_cycles: int | None = None
     flush_events: int | None = None
     visibility: str = VIS_PUBLIC
     benchmark_tier: str = TIER_SHORTENED
     perf_track: str | None = None
+    dual_env_cache_track: bool = False
     delayed_cycles: int | None = None
     delayed_status: str | None = None
     delayed_bus_wait_cycles: int | None = None
+    delayed_ibus_stall_cycles: int | None = None
+    delayed_dbus_stall_cycles: int | None = None
     memory_delay_cycles: int | None = None
 
 
@@ -945,6 +990,8 @@ def compute_visibility_summary(results: list[TestResult]) -> dict:
 
 
 BUS_WAIT_RE = re.compile(r"^Bus stall cycles:.*\btotal=(\d+)\b", re.M)
+IBUS_STALL_RE = re.compile(r"^Bus stall cycles:.*\bibus=(\d+)\b", re.M)
+DBUS_STALL_RE = re.compile(r"^Bus stall cycles:.*\bdbus=(\d+)\b", re.M)
 STALL_CYCLES_RE = re.compile(r"^Stall cycles:\s*(\d+)\b", re.M)
 FLUSH_EVENTS_RE = re.compile(r"^Flush events:\s*(\d+)\b", re.M)
 EXEC_CYCLES_RE = re.compile(r"^Executed cycles:\s*(\d+)\b", re.M)
@@ -955,12 +1002,16 @@ HOST_TIMER_RE = re.compile(
 
 
 def parse_sim_microarch_counters(sim_out: str) -> dict[str, int | None]:
-    """从 sim_stdout.txt 解析可选微架构与总线等待计数器（无输出时返回 None，保持向后兼容）。"""
+    """从 sim_stdout.txt 解析可选微架构与总线等待计数器（含 ibus/dbus 停顿拆分，无输出时返回 None 保持向后兼容）。"""
     m_bus = BUS_WAIT_RE.search(sim_out)
+    m_ibus = IBUS_STALL_RE.search(sim_out)
+    m_dbus = DBUS_STALL_RE.search(sim_out)
     m_stall = STALL_CYCLES_RE.search(sim_out)
     m_flush = FLUSH_EVENTS_RE.search(sim_out)
     return {
         "bus_wait_cycles": int(m_bus.group(1)) if m_bus else None,
+        "ibus_stall_cycles": int(m_ibus.group(1)) if m_ibus else None,
+        "dbus_stall_cycles": int(m_dbus.group(1)) if m_dbus else None,
         "stall_cycles": int(m_stall.group(1)) if m_stall else None,
         "flush_events": int(m_flush.group(1)) if m_flush else None,
     }
@@ -1613,6 +1664,8 @@ def run_one(
     mem_stall_max: int | None = None,
     opt_override: str | None = None,
     sandbox_cfg: SandboxConfig | None = None,
+    ibus_latency: int | None = None,
+    dbus_latency: int | None = None,
 ) -> TestResult:
     name = doc["name"]
     suite = doc["suite"]
@@ -1622,6 +1675,7 @@ def run_one(
         benchmark_tier = TIER_SHORTENED
     raw_track = doc.get("perf_track")
     perf_track = str(raw_track) if raw_track in VALID_PERF_TRACKS else None
+    dual_env_cache_track = bool(doc.get("dual_env_cache_track", False))
     is_hidden = visibility == VIS_HIDDEN
     test_dir = yaml_path.parent.resolve()
     rel_dir = f"<hidden>/{name}" if is_hidden else safe_rel(test_dir)
@@ -1638,6 +1692,7 @@ def run_one(
             visibility=visibility,
             benchmark_tier=benchmark_tier,
             perf_track=perf_track,
+            dual_env_cache_track=dual_env_cache_track,
             **kwargs,
         )
 
@@ -1692,7 +1747,8 @@ def run_one(
             env = os.environ.copy()
             for stale_key in (
                 "LOAD_DATA", "DUMP_MEM", "EXTRA_CFLAGS", "CM_ITERS", "EMBENCH_GSF",
-                "WAVE", "WAVE_FILE", "MEM_LATENCY", "MEM_STALL_SEED", "MEM_STALL_MAX",
+                "WAVE", "WAVE_FILE", "MEM_LATENCY", "IBUS_LATENCY", "DBUS_LATENCY",
+                "MEM_STALL_SEED", "MEM_STALL_MAX",
             ):
                 env.pop(stale_key, None)
             for ek, ev in safe_core_env.items():
@@ -1780,17 +1836,32 @@ def run_one(
             )
             if eff_latency > 0:
                 env["MEM_LATENCY"] = str(eff_latency)
+            if ibus_latency is not None:
+                env["IBUS_LATENCY"] = str(ibus_latency)
+            if dbus_latency is not None:
+                env["DBUS_LATENCY"] = str(dbus_latency)
             if eff_stall_seed > 0:
                 env["MEM_STALL_SEED"] = str(eff_stall_seed)
             if eff_stall_max is not None:
                 env["MEM_STALL_MAX"] = str(eff_stall_max)
 
-            wait_scale = 1.0 + eff_latency + ((eff_stall_max if eff_stall_max is not None else 3) * 0.75 if eff_stall_seed > 0 else 0.0)
+            eff_max_lat = max(
+                eff_latency,
+                ibus_latency if ibus_latency is not None else eff_latency,
+                dbus_latency if dbus_latency is not None else eff_latency,
+            )
+            wait_scale = 1.0 + eff_max_lat + ((eff_stall_max if eff_stall_max is not None else 3) * 0.75 if eff_stall_seed > 0 else 0.0)
             scaled_cycles = max(1, int(round(doc["run"]["max_cycles"] * core_cfg.cycle_scale * wait_scale)))
             timeout_s = float(doc["run"].get("timeout_s", default_timeout_s))
 
             if use_docker_sandbox:
                 assert sandbox_cfg is not None
+                _chk_cfg = doc.get("check") or {}
+                _masked_refs = tuple(
+                    str(_chk_cfg[k]).strip()
+                    for k in ("expected_file", "signature_ref")
+                    if isinstance(_chk_cfg.get(k), str) and str(_chk_cfg.get(k)).strip()
+                )
                 try:
                     sres = run_test_in_docker_sandbox(
                         cfg=sandbox_cfg,
@@ -1804,6 +1875,7 @@ def run_one(
                         core_env=core_cfg.env,
                         exec_env=env,
                         timeout_s=timeout_s,
+                        masked_rel_paths=_masked_refs,
                     )
                 except (FileNotFoundError, ValueError) as exc:
                     wall = round(time.monotonic() - t0, 2)
@@ -1900,11 +1972,15 @@ def run_one(
                     bss_bytes=bss_b,
                     wall_s=wall,
                     bus_wait_cycles=micro_cnt["bus_wait_cycles"],
+                    ibus_stall_cycles=micro_cnt["ibus_stall_cycles"],
+                    dbus_stall_cycles=micro_cnt["dbus_stall_cycles"],
                     stall_cycles=micro_cnt["stall_cycles"],
                     flush_events=micro_cnt["flush_events"],
                 )
         micro_cnt = parse_sim_microarch_counters(sim_out) if sim_out else {
             "bus_wait_cycles": None,
+            "ibus_stall_cycles": None,
+            "dbus_stall_cycles": None,
             "stall_cycles": None,
             "flush_events": None,
         }
@@ -1940,7 +2016,12 @@ def run_one(
                 if mem_stall_max is not None
                 else (int(mem_cfg_chk["stall_max_cycles"]) if "stall_max_cycles" in mem_cfg_chk else None)
             )
-            eff_wait_scale = 1.0 + eff_lat_chk + (
+            eff_max_lat_chk = max(
+                eff_lat_chk,
+                ibus_latency if ibus_latency is not None else eff_lat_chk,
+                dbus_latency if dbus_latency is not None else eff_lat_chk,
+            )
+            eff_wait_scale = 1.0 + eff_max_lat_chk + (
                 (eff_smax_chk if eff_smax_chk is not None else 3) * 0.75 if eff_seed_chk > 0 else 0.0
             )
             measure_cfg = doc.get("measure_region") or {}
@@ -1981,6 +2062,8 @@ def run_one(
             score=score,
             wall_s=wall,
             bus_wait_cycles=micro_cnt["bus_wait_cycles"],
+            ibus_stall_cycles=micro_cnt["ibus_stall_cycles"],
+            dbus_stall_cycles=micro_cnt["dbus_stall_cycles"],
             stall_cycles=micro_cnt["stall_cycles"],
             flush_events=micro_cnt["flush_events"],
         )
@@ -2382,6 +2465,8 @@ def _run_task_batch(
     mem_stall_max: int | None = None,
     opt_override: str | None = None,
     sandbox_cfg: SandboxConfig | None = None,
+    ibus_latency: int | None = None,
+    dbus_latency: int | None = None,
 ) -> list[TestResult]:
     if not batch:
         return []
@@ -2392,6 +2477,7 @@ def _run_task_batch(
             pool.submit(
                 run_one, yp, doc, core_cfg, out_root, timeout_s, no_run, ibex_trace,
                 mem_latency, mem_stall_seed, mem_stall_max, opt_override, sandbox_cfg,
+                ibus_latency, dbus_latency,
             )
             for yp, doc in batch
         ]
@@ -2416,6 +2502,8 @@ def run_single_core(
     opt_override: str | None = None,
     sandbox_cfg: SandboxConfig | None = None,
     memory_delay_cycles: int | None = None,
+    ibus_latency: int | None = None,
+    dbus_latency: int | None = None,
 ) -> tuple[list[TestResult], float, dict]:
     t_all = time.monotonic()
     results: list[TestResult] = list(schema_errors)
@@ -2423,7 +2511,11 @@ def run_single_core(
     def _resolve_memory_delay() -> int:
         if memory_delay_cycles is not None:
             return max(0, int(memory_delay_cycles))
-        if mem_latency is not None and mem_latency > 0:
+        if (
+            (mem_latency is not None and mem_latency > 0)
+            or (ibus_latency is not None and ibus_latency > 0)
+            or (dbus_latency is not None and dbus_latency > 0)
+        ):
             return 0
         return DEFAULT_MEMORY_DELAY_CYCLES
 
@@ -2435,23 +2527,44 @@ def run_single_core(
         if eff_delay <= 0:
             return
         res_by_name = {r.name: r for r in cur_results}
-        mem_tasks = [
-            (yp, doc) for yp, doc in candidate_tasks
-            if doc.get("suite") in PERF_SUITES
-            and doc.get("perf_track") == "memory"
-            and (res_by_name.get(doc["name"]) is not None)
-            and res_by_name[doc["name"]].status not in (ST_SKIP, ST_SKIP_GATED)
-        ]
-        if not mem_tasks:
+        seen_dual: set[str] = set()
+        dual_tasks: list[tuple[Path, dict]] = []
+        mem_cnt = 0
+        cache_env_cnt = 0
+        for yp, doc in candidate_tasks:
+            tname = doc["name"]
+            if tname in seen_dual:
+                continue
+            if doc.get("suite") not in PERF_SUITES:
+                continue
+            is_mem = doc.get("perf_track") == "memory"
+            is_cache_env = bool(doc.get("dual_env_cache_track", False))
+            if not (is_mem or is_cache_env):
+                continue
+            orig_r = res_by_name.get(tname)
+            if orig_r is None or orig_r.status in (ST_SKIP, ST_SKIP_GATED):
+                continue
+            seen_dual.add(tname)
+            dual_tasks.append((yp, doc))
+            if is_mem:
+                mem_cnt += 1
+            if is_cache_env:
+                cache_env_cnt += 1
+        if not dual_tasks:
             return
+        scope_bits: list[str] = []
+        if mem_cnt > 0:
+            scope_bits.append(f"访存赛道 {mem_cnt} 项")
+        if cache_env_cnt > 0:
+            scope_bits.append(f"独立双环境缓存赛道 {cache_env_cnt} 项")
         print(
-            f"[MEM-DUAL] {core_cfg.name}: 访存赛道双延迟口径补充评测 "
-            f"(lat=0 已完成 -> 运行片外延迟 lat={eff_delay}, 共 {len(mem_tasks)} 项)..."
+            f"[MEM-DUAL] {core_cfg.name}: 双存储环境延迟补充评测 ({' + '.join(scope_bits)} · "
+            f"lat=0 已完成 -> 运行片外延迟 lat={eff_delay}, 去重共 {len(dual_tasks)} 项)..."
         )
         delayed_out_root = out_root / f"_mem_lat{eff_delay}"
         delayed_res = _run_task_batch(
             core_cfg,
-            mem_tasks,
+            dual_tasks,
             delayed_out_root,
             jobs,
             timeout_s,
@@ -2462,6 +2575,8 @@ def run_single_core(
             mem_stall_max,
             opt_override,
             sandbox_cfg,
+            None,
+            None,
         )
         for dr in delayed_res:
             orig = res_by_name.get(dr.name)
@@ -2469,6 +2584,8 @@ def run_single_core(
                 orig.delayed_cycles = dr.cycles
                 orig.delayed_status = dr.status
                 orig.delayed_bus_wait_cycles = dr.bus_wait_cycles
+                orig.delayed_ibus_stall_cycles = dr.ibus_stall_cycles
+                orig.delayed_dbus_stall_cycles = dr.dbus_stall_cycles
                 orig.memory_delay_cycles = eff_delay
 
     if gate_func:
@@ -2482,6 +2599,7 @@ def run_single_core(
         stage1_res = _run_task_batch(
             core_cfg, stage1, out_root, jobs, timeout_s, no_run, ibex_trace,
             mem_latency, mem_stall_seed, mem_stall_max, opt_override, sandbox_cfg,
+            ibus_latency, dbus_latency,
         )
         results.extend(stage1_res)
 
@@ -2536,6 +2654,7 @@ def run_single_core(
                     _run_task_batch(
                         core_cfg, perf_tasks, out_root, jobs, timeout_s, no_run, ibex_trace,
                         mem_latency, mem_stall_seed, mem_stall_max, opt_override, sandbox_cfg,
+                        ibus_latency, dbus_latency,
                     )
                 )
                 _maybe_run_dual_latency_memory(results, perf_tasks)
@@ -2554,6 +2673,7 @@ def run_single_core(
             _run_task_batch(
                 core_cfg, tasks, out_root, jobs, timeout_s, no_run, ibex_trace,
                 mem_latency, mem_stall_seed, mem_stall_max, opt_override, sandbox_cfg,
+                ibus_latency, dbus_latency,
             )
         )
         _maybe_run_dual_latency_memory(results, tasks)
@@ -2836,6 +2956,196 @@ def _compute_perf_track_metrics(
                 }
 
     return scores_by_core, details_by_core, raw_scores_by_core, raw_ratios_by_core, detected_mem_delay
+
+
+def _compute_dual_env_cache_track(
+    sub_cfgs: list[CoreConfig],
+    sub_maps: list[dict[str, TestResult]],
+    raw_order: list[str],
+    cert_map: dict[str, dict],
+) -> dict[str, Any] | None:
+    """计算独立「片上 vs 片外 / 缓存效益」双环境分榜（所有核均跑 lat=0 与 lat=N，独立展示排名/保持率与 I/D 停顿拆分，不改变三赛道主榜权重）。"""
+    t_order = [
+        n for n in raw_order
+        if sub_maps[0][n].suite in PERF_SUITES and bool(sub_maps[0][n].dual_env_cache_track)
+    ]
+    if not t_order:
+        return None
+
+    delay_vals = [
+        int(m[n].memory_delay_cycles)
+        for m in sub_maps
+        for n in t_order
+        if m[n].memory_delay_cycles and int(m[n].memory_delay_cycles) > 0
+    ]
+    if not delay_vals:
+        return None
+    delay_n = delay_vals[0]
+
+    def _calc_pass(use_delayed: bool) -> tuple[str | None, dict[str, float | None], dict[str, float | None], dict[str, tuple[int, int, int, int]]]:
+        def _status_of(r: TestResult) -> str:
+            return str(r.delayed_status or ST_FAIL_SIM) if use_delayed else r.status
+
+        def _cycles_of(r: TestResult) -> int | None:
+            return r.delayed_cycles if use_delayed else r.cycles
+
+        active_idxs = [
+            i for i, m in enumerate(sub_maps)
+            if any(_status_of(m[n]) == ST_PASS and _cycles_of(m[n]) for n in t_order)
+        ]
+        eligible_idxs = [
+            i for i in active_idxs
+            if i == 0 or cert_map[sub_cfgs[i].name]["eligible_for_rank"]
+        ]
+        pool_idxs = eligible_idxs if eligible_idxs else active_idxs
+        if not pool_idxs:
+            return None, {c.name: None for c in sub_cfgs}, {c.name: None for c in sub_cfgs}, {c.name: (0, 0, 0, 0) for c in sub_cfgs}
+
+        pbase_idx = 0 if 0 in pool_idxs else pool_idxs[0]
+        pbase_cfg = sub_cfgs[pbase_idx]
+        pbase_map = sub_maps[pbase_idx]
+
+        common_names: list[str] = []
+        ratios_by_core: dict[str, list[float]] = {c.name: [] for c in sub_cfgs}
+        for n in t_order:
+            if all(_status_of(sub_maps[i][n]) == ST_PASS and _cycles_of(sub_maps[i][n]) for i in pool_idxs):
+                common_names.append(n)
+                bcyc = _cycles_of(pbase_map[n]) or 1
+                for i in pool_idxs:
+                    cn = sub_cfgs[i].name
+                    rcyc = _cycles_of(sub_maps[i][n]) or bcyc
+                    ratios_by_core[cn].append(1.0 if cn == pbase_cfg.name else (rcyc / bcyc))
+        for i in active_idxs:
+            if i in pool_idxs:
+                continue
+            cn = sub_cfgs[i].name
+            for n in t_order:
+                r0, r1 = pbase_map[n], sub_maps[i][n]
+                c0, c1 = _cycles_of(r0), _cycles_of(r1)
+                if _status_of(r0) == ST_PASS and _status_of(r1) == ST_PASS and c0 and c1:
+                    ratios_by_core[cn].append(c1 / c0)
+
+        out_scores: dict[str, float | None] = {}
+        out_ratios: dict[str, float | None] = {}
+        out_counts: dict[str, tuple[int, int, int, int]] = {}
+        for c, m in zip(sub_cfgs, sub_maps):
+            cn = c.name
+            t_pass = sum(1 for n in t_order if _status_of(m[n]) == ST_PASS)
+            t_skip = sum(1 for n in t_order if _status_of(m[n]) == ST_SKIP)
+            t_gated = sum(1 for n in t_order if _status_of(m[n]) == ST_SKIP_GATED)
+            t_fail = sum(1 for n in t_order if _status_of(m[n]) in FAIL_STATES)
+            out_counts[cn] = (t_pass, t_fail, t_skip, t_gated)
+            t_denom = len(t_order) - t_skip - t_gated
+            gm_r = _geomean(ratios_by_core[cn])
+            if gm_r and gm_r > 0:
+                sc = 100.0 / gm_r
+                if t_denom > 0 and t_pass < t_denom:
+                    sc *= t_pass / t_denom
+                out_scores[cn] = sc
+                out_ratios[cn] = gm_r
+            elif t_denom > 0:
+                out_scores[cn] = 0.0
+                out_ratios[cn] = None
+            else:
+                out_scores[cn] = None
+                out_ratios[cn] = None
+        return pbase_cfg.name, out_scores, out_ratios, out_counts
+
+    base_ideal, ideal_sc_map, ideal_rt_map, ideal_cnt_map = _calc_pass(use_delayed=False)
+    base_delayed, delayed_sc_map, delayed_rt_map, delayed_cnt_map = _calc_pass(use_delayed=True)
+    baseline_name = base_ideal or base_delayed or sub_cfgs[0].name
+
+    def _assign_ranks(sc_map: dict[str, float | None]) -> dict[str, int | None]:
+        eligible = [
+            (float(sc_map[c.name]), c.name)
+            for c in sub_cfgs
+            if cert_map[c.name]["eligible_for_rank"] and sc_map.get(c.name) is not None and float(sc_map[c.name]) > 0.0
+        ]
+        eligible.sort(key=lambda x: (-x[0], x[1]))
+        ranks: dict[str, int | None] = {c.name: None for c in sub_cfgs}
+        for idx, (_, cn) in enumerate(eligible, 1):
+            ranks[cn] = idx
+        return ranks
+
+    ideal_ranks = _assign_ranks(ideal_sc_map)
+    delayed_ranks = _assign_ranks(delayed_sc_map)
+
+    entries: list[dict[str, Any]] = []
+    cores_map: dict[str, dict[str, Any]] = {}
+    for c, m in zip(sub_cfgs, sub_maps):
+        cn = c.name
+        i_pass, i_fail, i_skip, i_gated = ideal_cnt_map[cn]
+        d_pass, d_fail, _, _ = delayed_cnt_map[cn]
+        s_i = ideal_sc_map[cn]
+        s_d = delayed_sc_map[cn]
+        r_i = ideal_rt_map[cn]
+        r_d = delayed_rt_map[cn]
+        rk_i = ideal_ranks[cn]
+        rk_d = delayed_ranks[cn]
+        rank_delta = (rk_i - rk_d) if (rk_i is not None and rk_d is not None) else None
+
+        sd_ratios = [
+            m[n].delayed_cycles / m[n].cycles
+            for n in t_order
+            if m[n].status == ST_PASS and m[n].delayed_status == ST_PASS and m[n].cycles and m[n].delayed_cycles
+        ]
+        sd_gm = _geomean(sd_ratios)
+        ret_pct = round(100.0 / sd_gm, 1) if (sd_gm and sd_gm > 0) else None
+
+        bus_vals = [m[n].delayed_bus_wait_cycles for n in t_order if m[n].delayed_status == ST_PASS and m[n].delayed_bus_wait_cycles is not None]
+        ibus_vals = [m[n].delayed_ibus_stall_cycles for n in t_order if m[n].delayed_status == ST_PASS and m[n].delayed_ibus_stall_cycles is not None]
+        dbus_vals = [m[n].delayed_dbus_stall_cycles for n in t_order if m[n].delayed_status == ST_PASS and m[n].delayed_dbus_stall_cycles is not None]
+        bus_sum = sum(bus_vals) if bus_vals else None
+        ibus_sum = sum(ibus_vals) if ibus_vals else None
+        dbus_sum = sum(dbus_vals) if dbus_vals else None
+        id_tot = (ibus_sum + dbus_sum) if (ibus_sum is not None and dbus_sum is not None) else 0
+
+        item = {
+            "core": cn,
+            "display_name": c.display_name,
+            "has_cache": bool(c.cache_info.get("has_cache", False)),
+            "cache_label": str(c.cache_info.get("label", "无 Cache")),
+            "eligible_for_rank": bool(cert_map[cn]["eligible_for_rank"]),
+            "total": len(t_order),
+            "memory_delay_cycles": delay_n,
+            "ideal_score": round(s_i, 1) if s_i is not None else None,
+            "ideal_cycle_ratio": round(r_i, 3) if r_i is not None else None,
+            "ideal_rank": rk_i,
+            "ideal_pass": i_pass,
+            "ideal_fail": i_fail,
+            "delayed_score": round(s_d, 1) if s_d is not None else None,
+            "delayed_cycle_ratio": round(r_d, 3) if r_d is not None else None,
+            "delayed_rank": rk_d,
+            "delayed_pass": d_pass,
+            "delayed_fail": d_fail,
+            "rank_delta": rank_delta,
+            "slowdown_ratio": round(sd_gm, 3) if sd_gm is not None else None,
+            "retention_pct": ret_pct,
+            "delayed_bus_wait_cycles": bus_sum,
+            "delayed_ibus_stall_cycles": ibus_sum,
+            "delayed_dbus_stall_cycles": dbus_sum,
+            "ibus_stall_share_pct": round(100.0 * ibus_sum / id_tot, 1) if id_tot > 0 else None,
+            "dbus_stall_share_pct": round(100.0 * dbus_sum / id_tot, 1) if id_tot > 0 else None,
+        }
+        cores_map[cn] = item
+        entries.append(item)
+
+    entries.sort(
+        key=lambda x: (
+            0 if x["eligible_for_rank"] else 1,
+            -(x["delayed_score"] if x["delayed_score"] is not None else -1.0),
+            -(x["ideal_score"] if x["ideal_score"] is not None else -1.0),
+            x["core"],
+        )
+    )
+    return {
+        "enabled": True,
+        "baseline": baseline_name,
+        "memory_delay_cycles": delay_n,
+        "total": len(t_order),
+        "cores": cores_map,
+        "entries": entries,
+    }
 
 
 def _compute_pareto_and_track_profiles(
@@ -3372,6 +3682,7 @@ def build_comparison_report(
             track_raw_ratios_map,
             sub_mem_delay,
         ) = _compute_perf_track_metrics(sub_cfgs, sub_maps, raw_order, cert_map)
+        sub_dual_env_cache = _compute_dual_env_cache_track(sub_cfgs, sub_maps, raw_order, cert_map)
 
         active_scoring_tracks = [
             tk for tk in SCORING_PERF_TRACKS
@@ -3658,6 +3969,7 @@ def build_comparison_report(
                 "flat_perf_score": round(raw_flat_perf_score, 1),
                 "perf_track_scores": track_scores_map[cn],
                 "perf_track_details": track_details_map[cn],
+                "dual_env_cache": (sub_dual_env_cache["cores"].get(cn) if sub_dual_env_cache else None),
                 "compliance_score": compliance_score,
                 "code_density_score": code_density_score,
                 "perf_cycle_ratio": gm_perf,
@@ -3715,6 +4027,7 @@ def build_comparison_report(
             perf_basis,
             track_rankings,
             sub_mem_delay,
+            sub_dual_env_cache,
         )
 
     # --- 综合排行榜与双榜（基础标准榜 + 性能极限榜）+ 按 ISA 赛道分榜 ---
@@ -3726,6 +4039,7 @@ def build_comparison_report(
         open_perf_basis,
         open_track_rankings,
         open_mem_delay,
+        open_dual_env_cache,
     ) = _compute_leaderboard_subset(list(range(len(cfgs))))
     fairness_contract["memory_delay_cycles"] = open_mem_delay
 
@@ -3743,6 +4057,7 @@ def build_comparison_report(
         std_perf_basis,
         std_track_rankings,
         _,
+        std_dual_env_cache,
     ) = _compute_leaderboard_subset(std_indices)
 
     std_sub_boards: dict[str, dict] = {}
@@ -3750,7 +4065,7 @@ def build_comparison_report(
         cls_meta = STANDARD_ISA_CLASS_META[cls]
         cls_indices = [i for i in std_indices if cfgs[i].standard_isa_class == cls]
         if cls_indices:
-            c_lb, c_base, c_common, c_perf_cnt, c_perf_basis, c_trk_ranks, _ = _compute_leaderboard_subset(cls_indices)
+            c_lb, c_base, c_common, c_perf_cnt, c_perf_basis, c_trk_ranks, _, _ = _compute_leaderboard_subset(cls_indices)
         else:
             c_lb, c_base, c_common, c_perf_cnt, c_perf_basis, c_trk_ranks = [], None, 0, 0, "perf_bench", {}
         std_sub_boards[cls] = {
@@ -3815,7 +4130,7 @@ def build_comparison_report(
         track_buckets.setdefault(c.isa_track, []).append(i)
     track_leaderboards: dict[str, dict] = {}
     for trk, idxs in track_buckets.items():
-        sub_lb, sub_base_name, sub_common_cnt, sub_perf_cnt, sub_perf_basis, sub_trk_ranks, _ = _compute_leaderboard_subset(idxs)
+        sub_lb, sub_base_name, sub_common_cnt, sub_perf_cnt, sub_perf_basis, sub_trk_ranks, _, _ = _compute_leaderboard_subset(idxs)
         track_leaderboards[trk] = {
             "track": trk,
             "kind": "profile",
@@ -4096,6 +4411,34 @@ def build_comparison_report(
                 sd_s = f"{md_mem['slowdown_ratio']:.2f}x" if md_mem.get("slowdown_ratio") is not None else "-"
                 lines.append(f"| `{c.name}` | {e_c.get('cache_label', '无 Cache')} | {id_s} | {dl_s} | {sy_s} | {sd_s} |")
 
+        if open_dual_env_cache and open_dual_env_cache.get("entries"):
+            ce_delay = open_dual_env_cache["memory_delay_cycles"]
+            ce_tot = open_dual_env_cache["total"]
+            ce_base = open_dual_env_cache["baseline"]
+            lines.extend([
+                "",
+                f"### 🧭 片上 vs 片外 / 缓存效益独立双环境分榜（共 {ce_tot} 项多体量端到端与大代码负载 · 基线 `{ce_base}=100.0` · 独立展示不改变三赛道主榜权重）",
+                "",
+                f"| 处理器核 | Cache 结构 | 片上零等待 (`lat=0`) | 片外主存 (`lat={ce_delay}`) | 名次变化 (`Δ`) | 性能保持率 (`lat=0/lat={ce_delay}`) | 片外降速比 | 总线停顿归因 (`i_axi` vs `d_axi`) |",
+                "| :--- | :---: | ---: | ---: | :---: | ---: | ---: | :--- |",
+            ])
+            for ce in open_dual_env_cache["entries"]:
+                i_sc = f"**{ce['ideal_score']:.1f}**" + (f" (#{ce['ideal_rank']})" if ce.get("ideal_rank") else "") if ce.get("ideal_score") is not None else "-"
+                d_sc = f"**{ce['delayed_score']:.1f}**" + (f" (#{ce['delayed_rank']})" if ce.get("delayed_rank") else "") if ce.get("delayed_score") is not None else "-"
+                rd = ce.get("rank_delta")
+                rd_s = (f"⬆️ +{rd}" if rd > 0 else (f"⬇️ {rd}" if rd < 0 else "➖ 0")) if rd is not None else "-"
+                ret_s = f"**{ce['retention_pct']:.1f}%**" if ce.get("retention_pct") is not None else "-"
+                sd_s = f"{ce['slowdown_ratio']:.2f}x" if ce.get("slowdown_ratio") is not None else "-"
+                if ce.get("ibus_stall_share_pct") is not None and ce.get("dbus_stall_share_pct") is not None:
+                    stall_s = f"取指 `i_axi` **{ce['ibus_stall_share_pct']:.1f}%** / 数据 `d_axi` **{ce['dbus_stall_share_pct']:.1f}%**"
+                elif ce.get("delayed_bus_wait_cycles") is not None:
+                    stall_s = f"单口统一总线 (`total={ce['delayed_bus_wait_cycles']:,}`)"
+                else:
+                    stall_s = "-"
+                lines.append(
+                    f"| `{ce['core']}` | {ce['cache_label']} | {i_sc} | {d_sc} | {rd_s} | {ret_s} | {sd_s} | {stall_s} |"
+                )
+
     lines.extend([
         "",
         "## 一、被测核规格与 6 态总览",
@@ -4238,6 +4581,7 @@ def build_comparison_report(
         "perf_basis": open_perf_basis,
         "scoring_version": SCORING_VERSION,
         "memory_delay_cycles": open_mem_delay,
+        "dual_env_cache_track": open_dual_env_cache,
         "hidden_suite_fingerprint": fp_info.get("hidden_suite_fingerprint"),
         "hidden_suite_version": fp_info.get("hidden_suite_version"),
         "min_libc_sha256": fp_info.get("min_libc_sha256"),
@@ -4287,14 +4631,19 @@ def _deserialize_result(raw: dict) -> TestResult:
         score=raw.get("score"),
         wall_s=float(raw.get("wall_s") or 0.0),
         bus_wait_cycles=raw.get("bus_wait_cycles"),
+        ibus_stall_cycles=raw.get("ibus_stall_cycles"),
+        dbus_stall_cycles=raw.get("dbus_stall_cycles"),
         stall_cycles=raw.get("stall_cycles"),
         flush_events=raw.get("flush_events"),
         visibility=str(raw.get("visibility") or VIS_PUBLIC),
         benchmark_tier=str(raw.get("benchmark_tier") or TIER_SHORTENED),
         perf_track=str(raw_track) if raw_track in VALID_PERF_TRACKS else None,
+        dual_env_cache_track=bool(raw.get("dual_env_cache_track", False)),
         delayed_cycles=raw.get("delayed_cycles"),
         delayed_status=raw.get("delayed_status"),
         delayed_bus_wait_cycles=raw.get("delayed_bus_wait_cycles"),
+        delayed_ibus_stall_cycles=raw.get("delayed_ibus_stall_cycles"),
+        delayed_dbus_stall_cycles=raw.get("delayed_dbus_stall_cycles"),
         memory_delay_cycles=raw.get("memory_delay_cycles"),
     )
 
@@ -4505,6 +4854,18 @@ def main(argv: list[str] | None = None) -> int:
         help="覆盖 SRAM 额外访存等待周期数（0=默认 1 周期基线，>0 模拟多周期片外存储延迟；自动放大 max_cycles）",
     )
     ap.add_argument(
+        "--ibus-latency",
+        type=int,
+        default=None,
+        help="可选消融：独立覆盖指令口 (i_axi) 额外等待周期数（缺省继承 --mem-latency）",
+    )
+    ap.add_argument(
+        "--dbus-latency",
+        type=int,
+        default=None,
+        help="可选消融：独立覆盖数据口 (d_axi) 额外等待周期数（缺省继承 --mem-latency）",
+    )
+    ap.add_argument(
         "--memory-delay-cycles",
         type=int,
         default=None,
@@ -4689,6 +5050,8 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     for flag, val in (
         ("--mem-latency", args.mem_latency),
+        ("--ibus-latency", args.ibus_latency),
+        ("--dbus-latency", args.dbus_latency),
         ("--memory-delay-cycles", args.memory_delay_cycles),
         ("--mem-stall-seed", args.mem_stall_seed),
         ("--mem-stall-max", args.mem_stall_max),
@@ -5088,6 +5451,8 @@ def main(argv: list[str] | None = None) -> int:
             opt_override=args.opt_override,
             sandbox_cfg=sandbox_cfg,
             memory_delay_cycles=args.memory_delay_cycles,
+            ibus_latency=args.ibus_latency,
+            dbus_latency=args.dbus_latency,
         )
         print_terminal_summary(
             core_cfg, rerun_res, rerun_wall, gate_info=rerun_gate, include_hidden_rows=args.include_hidden_rows
@@ -5237,6 +5602,8 @@ def main(argv: list[str] | None = None) -> int:
                     opt_override=args.opt_override,
                     sandbox_cfg=sandbox_cfg,
                     memory_delay_cycles=args.memory_delay_cycles,
+                    ibus_latency=args.ibus_latency,
+                    dbus_latency=args.dbus_latency,
                 )
                 print_terminal_summary(
                     core_cfg, results, total_wall, gate_info=gate_info, include_hidden_rows=args.include_hidden_rows
@@ -5286,6 +5653,8 @@ def main(argv: list[str] | None = None) -> int:
                 opt_override=args.opt_override,
                 sandbox_cfg=sandbox_cfg,
                 memory_delay_cycles=args.memory_delay_cycles,
+                ibus_latency=args.ibus_latency,
+                dbus_latency=args.dbus_latency,
             )
             print_terminal_summary(
                 cfg, res, wall, gate_info=ginfo, include_hidden_rows=args.include_hidden_rows
@@ -5418,6 +5787,8 @@ def main(argv: list[str] | None = None) -> int:
         opt_override=args.opt_override,
         sandbox_cfg=sandbox_cfg,
         memory_delay_cycles=args.memory_delay_cycles,
+        ibus_latency=args.ibus_latency,
+        dbus_latency=args.dbus_latency,
     )
     print_terminal_summary(
         core_cfg, results, total_wall, gate_info=gate_info, include_hidden_rows=args.include_hidden_rows

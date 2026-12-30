@@ -31,6 +31,11 @@
       "enum": ["compute", "control", "memory", "e2e_ref", "composite"],
       "description": "可选：性能基准所属能力赛道（compute=计算 / control=控制流 / memory=访存 / e2e_ref=端到端综合参考组[不参与主榜加权]；保留 composite 兼容历史数据），用于对外按赛道聚合评分而不暴露单题名"
     },
+    "dual_env_cache_track": {
+      "type": "boolean",
+      "default": false,
+      "description": "可选：是否纳入独立双环境/缓存效益分榜（所有核必跑片上 lat=0 与片外 lat=N，独立展示排名与保持率，不改变三赛道主榜权重）"
+    },
     "benchmark_tier": {
       "enum": ["shortened_sim", "formal_hardware"],
       "default": "shortened_sim",
