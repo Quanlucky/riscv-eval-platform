@@ -146,11 +146,21 @@ class Axi4SlavePort {
       bool read_only = false,
       uint32_t channel_salt = 0,
       bool abort_on_error = true,
-      bool allow_oob_read_decerr = false)
+      bool allow_oob_read_decerr = false,
+      int32_t fixed_latency_override = -1)
       : bus_(bus),
-        rd_wait_gen_(cfg.mem_latency, cfg.mem_stall_seed, cfg.mem_stall_max, channel_salt ^ 0xA1104E01u),
-        wr_wait_gen_(cfg.mem_latency, cfg.mem_stall_seed, cfg.mem_stall_max, channel_salt ^ 0xA1104E02u),
-        fixed_latency_rd_(cfg.mem_latency),
+        rd_wait_gen_(
+            fixed_latency_override >= 0 ? static_cast<uint32_t>(fixed_latency_override) : cfg.mem_latency,
+            cfg.mem_stall_seed,
+            cfg.mem_stall_max,
+            channel_salt ^ 0xA1104E01u),
+        wr_wait_gen_(
+            fixed_latency_override >= 0 ? static_cast<uint32_t>(fixed_latency_override) : cfg.mem_latency,
+            cfg.mem_stall_seed,
+            cfg.mem_stall_max,
+            channel_salt ^ 0xA1104E02u),
+        fixed_latency_rd_(
+            fixed_latency_override >= 0 ? static_cast<uint32_t>(fixed_latency_override) : cfg.mem_latency),
         random_backpressure_(cfg.mem_stall_seed != 0 && cfg.mem_stall_max > 0),
         port_name_(std::move(port_name)),
         read_only_(read_only),
@@ -711,10 +721,16 @@ inline int run_axi4_single_port_sim(
   if (!bus.init(cfg)) {
     return 1;
   }
-  Axi4SlavePort axi(bus, cfg, "m_axi", false, 0xA1400001u, true);
+  const int32_t single_lat = static_cast<int32_t>(
+      std::max(cfg.effective_ibus_latency(), cfg.effective_dbus_latency()));
+  if (cfg.ibus_latency >= 0 && cfg.dbus_latency >= 0 && cfg.ibus_latency != cfg.dbus_latency) {
+    std::cerr << "[WARN] Single-port AXI4 core does not separate ibus/dbus; using max(ibus_latency="
+              << cfg.ibus_latency << ", dbus_latency=" << cfg.dbus_latency << ")=" << single_lat << "\n";
+  }
+  Axi4SlavePort axi(bus, cfg, "m_axi", false, 0xA1400001u, true, false, single_lat);
 
   if (cfg.has_wait_model()) {
-    std::cout << "Memory wait model: fixed_extra_cycles=" << cfg.mem_latency
+    std::cout << "Memory wait model: fixed_extra_cycles=" << single_lat
               << " stall_seed=" << cfg.mem_stall_seed
               << " stall_max=" << cfg.mem_stall_max << "\n";
   }
@@ -880,11 +896,15 @@ inline int run_axi4_dual_port_sim(
     return 1;
   }
   // 指令口允许投机预取越界时返回标准 AXI4 DECERR 而不强杀仿真；数据口与所有协议违例仍严格中止
-  Axi4SlavePort ibus_axi(bus, cfg, "i_axi", true,  0xA1401111u, true, true);
-  Axi4SlavePort dbus_axi(bus, cfg, "d_axi", false, 0xA1402222u, true, false);
+  const int32_t eff_ibus_lat = static_cast<int32_t>(cfg.effective_ibus_latency());
+  const int32_t eff_dbus_lat = static_cast<int32_t>(cfg.effective_dbus_latency());
+  Axi4SlavePort ibus_axi(bus, cfg, "i_axi", true,  0xA1401111u, true, true,  eff_ibus_lat);
+  Axi4SlavePort dbus_axi(bus, cfg, "d_axi", false, 0xA1402222u, true, false, eff_dbus_lat);
 
   if (cfg.has_wait_model()) {
     std::cout << "Memory wait model: fixed_extra_cycles=" << cfg.mem_latency
+              << " ibus_latency=" << eff_ibus_lat
+              << " dbus_latency=" << eff_dbus_lat
               << " stall_seed=" << cfg.mem_stall_seed
               << " stall_max=" << cfg.mem_stall_max << "\n";
   }

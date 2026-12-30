@@ -11,7 +11,8 @@
 // 统一 CLI 接口：
 //   <Vsim> --bin=<image.bin> [--log=<uart.log>] [-c <max_cycles>] [--vcd=<wave.vcd>]
 //          [--load-data <file>@<addr>]... [--dump-mem <addr>:<len>:<out_file>]...
-//          [--mem-latency <N>] [--mem-stall-seed <seed>] [--mem-stall-max <M>]
+//          [--mem-latency <N>] [--ibus-latency <N>] [--dbus-latency <N>]
+//          [--mem-stall-seed <seed>] [--mem-stall-max <M>]
 
 #pragma once
 
@@ -63,13 +64,23 @@ struct SimConfig {
   std::string pc_hist_path;      // 可选：输出退休指令 PC 频次直方图，供 dynamic_profile.py 零大日志画像
   uint64_t max_cycles = 2000000ULL;
   uint32_t mem_latency = 0;      // 固定额外访存等待周期（0 = 默认 1 周期基线响应）
+  int32_t ibus_latency = -1;     // 可选：独立指令口额外等待周期（<0 时继承 mem_latency）
+  int32_t dbus_latency = -1;     // 可选：独立数据口额外等待周期（<0 时继承 mem_latency）
   uint32_t mem_stall_seed = 0;   // 非 0 开启确定性伪随机总线反压（xorshift32 种子）
   uint32_t mem_stall_max = 3;    // 随机反压单次最大额外等待拍数（仅 mem_stall_seed != 0 生效）
   std::vector<DataLoadSpec> data_loads;
   std::vector<MemDumpSpec> mem_dumps;
 
+  uint32_t effective_ibus_latency() const {
+    return ibus_latency >= 0 ? static_cast<uint32_t>(ibus_latency) : mem_latency;
+  }
+
+  uint32_t effective_dbus_latency() const {
+    return dbus_latency >= 0 ? static_cast<uint32_t>(dbus_latency) : mem_latency;
+  }
+
   bool has_wait_model() const {
-    return mem_latency > 0 || mem_stall_seed != 0;
+    return mem_latency > 0 || effective_ibus_latency() > 0 || effective_dbus_latency() > 0 || mem_stall_seed != 0;
   }
 };
 
@@ -137,7 +148,8 @@ inline void print_usage(const char *prog) {
       << "Usage: " << prog
       << " --bin=<image.bin> [--log=<uart.log>] [-c <max_cycles>] [--vcd=<wave.vcd>]\n"
       << "       [--pc-hist=<pc_hist.txt>] [--load-data <file>@<addr>]... [--dump-mem <addr>:<len>:<out_file>]...\n"
-      << "       [--mem-latency <N>] [--mem-stall-seed <seed>] [--mem-stall-max <M>]\n";
+      << "       [--mem-latency <N>] [--ibus-latency <N>] [--dbus-latency <N>]\n"
+      << "       [--mem-stall-seed <seed>] [--mem-stall-max <M>]\n";
 }
 
 // 返回值: 0=正常解析继续执行, 1=已打印 --help 应退出 0, -1=参数错误应退出 1
@@ -223,6 +235,36 @@ inline int parse_sim_args(int argc, char **argv, const std::string &default_log,
         std::cerr << "[ERROR] Invalid --mem-latency value: " << val << "\n";
         return -1;
       }
+    } else if (arg == "--ibus-latency") {
+      uint32_t tmp = 0;
+      if (i + 1 >= argc || !parse_u32(argv[++i], tmp) || tmp > 0x7FFFFFFFu) {
+        std::cerr << "[ERROR] Invalid value for --ibus-latency (expected uint32 >= 0)\n";
+        return -1;
+      }
+      cfg.ibus_latency = static_cast<int32_t>(tmp);
+    } else if (arg.rfind("--ibus-latency=", 0) == 0) {
+      uint32_t tmp = 0;
+      const std::string val = arg.substr(15);
+      if (!parse_u32(val, tmp) || tmp > 0x7FFFFFFFu) {
+        std::cerr << "[ERROR] Invalid --ibus-latency value: " << val << "\n";
+        return -1;
+      }
+      cfg.ibus_latency = static_cast<int32_t>(tmp);
+    } else if (arg == "--dbus-latency") {
+      uint32_t tmp = 0;
+      if (i + 1 >= argc || !parse_u32(argv[++i], tmp) || tmp > 0x7FFFFFFFu) {
+        std::cerr << "[ERROR] Invalid value for --dbus-latency (expected uint32 >= 0)\n";
+        return -1;
+      }
+      cfg.dbus_latency = static_cast<int32_t>(tmp);
+    } else if (arg.rfind("--dbus-latency=", 0) == 0) {
+      uint32_t tmp = 0;
+      const std::string val = arg.substr(15);
+      if (!parse_u32(val, tmp) || tmp > 0x7FFFFFFFu) {
+        std::cerr << "[ERROR] Invalid --dbus-latency value: " << val << "\n";
+        return -1;
+      }
+      cfg.dbus_latency = static_cast<int32_t>(tmp);
     } else if (arg == "--mem-stall-seed") {
       if (i + 1 >= argc || !parse_u32(argv[++i], cfg.mem_stall_seed)) {
         std::cerr << "[ERROR] Invalid value for --mem-stall-seed (expected uint32 >= 0)\n";

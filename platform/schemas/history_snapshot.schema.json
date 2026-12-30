@@ -325,6 +325,22 @@
             "slowdown_ratio": { "type": ["number", "null"], "exclusiveMinimum": 0 }
           }
         },
+        "dual_env_cache": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "description": "可选：片上 vs 片外 / 缓存效益独立双环境分榜指标（不改变三赛道主榜权重）",
+          "properties": {
+            "delay_cycles": { "type": ["integer", "null"], "minimum": 0 },
+            "ideal_score": { "type": ["number", "null"], "minimum": 0 },
+            "ideal_rank": { "type": ["integer", "null"], "minimum": 1 },
+            "delayed_score": { "type": ["number", "null"], "minimum": 0 },
+            "delayed_rank": { "type": ["integer", "null"], "minimum": 1 },
+            "retention_pct": { "type": ["number", "null"], "minimum": 0 },
+            "slowdown_ratio": { "type": ["number", "null"], "exclusiveMinimum": 0 },
+            "ibus_stall_share_pct": { "type": ["number", "null"], "minimum": 0, "maximum": 100 },
+            "dbus_stall_share_pct": { "type": ["number", "null"], "minimum": 0, "maximum": 100 }
+          }
+        },
         "pareto_optimal": { "type": ["boolean", "null"] },
         "min_track_score": { "type": ["number", "null"], "minimum": 0 },
         "balance_ratio": { "type": ["number", "null"], "minimum": 0, "maximum": 1 },

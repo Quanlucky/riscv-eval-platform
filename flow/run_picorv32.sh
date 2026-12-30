@@ -39,6 +39,8 @@ PC_HIST="${PC_HIST:-}"
 LOAD_DATA="${LOAD_DATA:-}"
 DUMP_MEM="${DUMP_MEM:-}"
 MEM_LATENCY="${MEM_LATENCY:-0}"
+IBUS_LATENCY="${IBUS_LATENCY:-}"
+DBUS_LATENCY="${DBUS_LATENCY:-}"
 MEM_STALL_SEED="${MEM_STALL_SEED:-0}"
 MEM_STALL_MAX="${MEM_STALL_MAX:-}"
 EXTRA_CFLAGS="${EXTRA_CFLAGS:-}"
@@ -269,6 +271,12 @@ if [ -n "$DUMP_MEM" ]; then
 fi
 if [ "${MEM_LATENCY:-0}" != "0" ]; then
   SIM_EXTRA_ARGS+=("--mem-latency=${MEM_LATENCY}")
+fi
+if [ -n "${IBUS_LATENCY:-}" ]; then
+  SIM_EXTRA_ARGS+=("--ibus-latency=${IBUS_LATENCY}")
+fi
+if [ -n "${DBUS_LATENCY:-}" ]; then
+  SIM_EXTRA_ARGS+=("--dbus-latency=${DBUS_LATENCY}")
 fi
 if [ "${MEM_STALL_SEED:-0}" != "0" ]; then
   SIM_EXTRA_ARGS+=("--mem-stall-seed=${MEM_STALL_SEED}")

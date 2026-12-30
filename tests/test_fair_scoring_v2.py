@@ -629,5 +629,191 @@ class TestDualLatencyMemoryTrack(unittest.TestCase):
             )
 
 
+class TestDualEnvCacheTrackAndBusStalls(unittest.TestCase):
+    """验证 ibus/dbus 停顿解析、独立双环境缓存分榜（不改变三赛道主榜权重）、HTML/PR 渲染与历史入账。"""
+
+    def test_parse_ibus_dbus_stalls_and_dual_env_cache_track_isolation(self) -> None:
+        mc_dual = runner.parse_sim_microarch_counters(
+            "Executed cycles: 50000\nBus stall cycles: ibus=31000 dbus=9000 total=40000\n"
+        )
+        self.assertEqual(mc_dual["bus_wait_cycles"], 40000)
+        self.assertEqual(mc_dual["ibus_stall_cycles"], 31000)
+        self.assertEqual(mc_dual["dbus_stall_cycles"], 9000)
+
+        mc_single = runner.parse_sim_microarch_counters("Bus stall cycles: total=12345\n")
+        self.assertEqual(mc_single["bus_wait_cycles"], 12345)
+        self.assertIsNone(mc_single["ibus_stall_cycles"])
+        self.assertIsNone(mc_single["dbus_stall_cycles"])
+
+        cfgs = [_make_cfg("nocache_fast"), _make_cfg("cached_core", has_cache=True)]
+        # On lat=0, nocache_fast beats cached_core (1000 vs 1250); on lat=6, cached_core flips to #1!
+        res_nc = _build_track_results(
+            compute_cycles=[1000], control_cycles=[1000], memory_cycles=[1000],
+            memory_delayed_cycles=[3000], memory_delay_n=6, e2e_cycles=[1000, 1000],
+        )
+        res_cc = _build_track_results(
+            compute_cycles=[1000], control_cycles=[1000], memory_cycles=[1000],
+            memory_delayed_cycles=[1500], memory_delay_n=6, e2e_cycles=[1250, 1250],
+        )
+        # First compute baseline Overall score WITHOUT dual_env_cache_track
+        _, cmp_before = runner.build_comparison_report(cfgs, [res_nc, res_cc])
+        ov_before = {e["core"]: e["overall_perf_score"] for e in cmp_before["leaderboard"]}
+
+        # Now mark e2e items + control item as dual_env_cache_track=True with lat=6 delayed data
+        for r in res_nc:
+            if r.perf_track in ("e2e_ref", "control"):
+                r.dual_env_cache_track = True
+                r.delayed_cycles = r.cycles * 4  # 4.0x slowdown without cache
+                r.delayed_status = runner.ST_PASS
+                r.memory_delay_cycles = 6
+                r.delayed_bus_wait_cycles = 1000
+                r.delayed_ibus_stall_cycles = 750
+                r.delayed_dbus_stall_cycles = 250
+        for r in res_cc:
+            if r.perf_track in ("e2e_ref", "control"):
+                r.dual_env_cache_track = True
+                r.delayed_cycles = int(r.cycles * 1.1)  # 1.1x slowdown with cache
+                r.delayed_status = runner.ST_PASS
+                r.memory_delay_cycles = 6
+                r.delayed_bus_wait_cycles = 200
+                r.delayed_ibus_stall_cycles = 80
+                r.delayed_dbus_stall_cycles = 120
+
+        md, cmp_after = runner.build_comparison_report(cfgs, [res_nc, res_cc])
+        ov_after = {e["core"]: e["overall_perf_score"] for e in cmp_after["leaderboard"]}
+        # 主榜三赛道 Overall 绝对不能被独立双环境缓存赛道改写
+        self.assertEqual(ov_before, ov_after)
+
+        de = cmp_after["dual_env_cache_track"]
+        self.assertIsNotNone(de)
+        self.assertTrue(de["enabled"])
+        self.assertEqual(de["total"], 3)
+        nc_ce = de["cores"]["nocache_fast"]
+        cc_ce = de["cores"]["cached_core"]
+        self.assertEqual(nc_ce["ideal_rank"], 1)
+        self.assertEqual(cc_ce["ideal_rank"], 2)
+        self.assertEqual(cc_ce["delayed_rank"], 1)
+        self.assertEqual(nc_ce["delayed_rank"], 2)
+        self.assertEqual(cc_ce["rank_delta"], 1)
+        self.assertEqual(nc_ce["rank_delta"], -1)
+        self.assertAlmostEqual(nc_ce["retention_pct"], 25.0, places=1)
+        self.assertGreater(cc_ce["retention_pct"], 85.0)
+        self.assertAlmostEqual(nc_ce["ibus_stall_share_pct"], 75.0, places=1)
+        self.assertAlmostEqual(nc_ce["dbus_stall_share_pct"], 25.0, places=1)
+
+        # Markdown, PR scorecard, HTML, and history schema verification
+        self.assertIn("缓存效益独立双环境分榜", md)
+        sc_md = format_pr_scorecard.render_scorecard(cmp_after, "cached_core")
+        self.assertIn("缓存效益独立双环境分榜", sc_md)
+        with tempfile.TemporaryDirectory() as td:
+            cmp_p = Path(td) / "cmp.json"
+            html_p = Path(td) / "report.html"
+            h_p = Path(td) / "hist.jsonl"
+            cmp_p.write_text(json.dumps(cmp_after, ensure_ascii=False), encoding="utf-8")
+            report.generate_report_file(cmp_p, html_p, enable_history=False)
+            html = html_p.read_text(encoding="utf-8")
+            self.assertIn("缓存效益独立双环境分榜", html)
+            node_bin = shutil.which("node") or shutil.which("node.exe")
+            if node_bin:
+                js_blocks = [
+                    body
+                    for attrs, body in re.findall(r"<script([^>]*)>(.*?)</script>", html, re.S | re.I)
+                    if not re.search(r'type=["\']application/json["\']', attrs, re.I)
+                ]
+                subprocess.run(
+                    [node_bin, "-e", "const fs=require('fs'),vm=require('vm');new vm.Script(fs.readFileSync(0,'utf8'));"],
+                    input="\n".join(js_blocks),
+                    text=True,
+                    check=True,
+                )
+            rec, _ = history.record_snapshot(cmp_p, history_path=h_p, label="dual-env-check")
+            v_ok, v_checks = history.verify_history(h_p, strict=True)
+            self.assertTrue(v_ok, msg=f"verify failed: {v_checks}")
+            cc_hist = next(c for c in rec["cores"] if c["core"] == "cached_core")
+            self.assertEqual(cc_hist["dual_env_cache"]["delayed_rank"], 1)
+
+
+class TestE2eRefConsistencyDiagnostics(unittest.TestCase):
+    """验证 Δ_e2e 偏离率、>25% 中性微架构诊断提示与正式核 >=5 才输出 Spearman ρ 的边界逻辑。"""
+
+    def test_divergence_notice_neutral_and_spearman_sample_gate(self) -> None:
+        # 1) 3 颗正式核（< 5）：计算 Δ_e2e 与中性提示，但抑制 Spearman ρ 避免小样本噪声
+        cfgs3 = [_make_cfg("base"), _make_cfg("balanced"), _make_cfg("divergent")]
+        # base: overall=100, e2e=100 -> Δ=0%
+        # balanced: overall=200, e2e=180 -> Δ=11.1% (<= 25%, 无提示)
+        # divergent: overall=200, e2e=125 -> Δ=60.0% (> 25%, 触发中性微架构提示)
+        res3 = [
+            _build_track_results(compute_cycles=[1000], control_cycles=[1000], memory_cycles=[1000], e2e_cycles=[1000, 1000]),
+            _build_track_results(compute_cycles=[500], control_cycles=[500], memory_cycles=[500], e2e_cycles=[556, 556]),
+            _build_track_results(compute_cycles=[500], control_cycles=[500], memory_cycles=[500], e2e_cycles=[800, 800]),
+        ]
+        md3, cmp3 = runner.build_comparison_report(cfgs3, res3)
+        e2e3 = cmp3["e2e_consistency"]
+        self.assertIsNotNone(e2e3)
+        self.assertEqual(e2e3["formal_sample_count"], 3)
+        self.assertFalse(e2e3["spearman_eligible"])
+        self.assertIsNone(e2e3["spearman_rho"])
+        self.assertEqual(e2e3["flagged_cores"], ["divergent"])
+        self.assertAlmostEqual(e2e3["cores"]["base"]["divergence_pct"], 0.0, places=1)
+        self.assertFalse(e2e3["cores"]["balanced"]["notice"])
+        self.assertTrue(e2e3["cores"]["divergent"]["notice"])
+        self.assertAlmostEqual(e2e3["cores"]["divergent"]["divergence_pct"], 60.0, places=1)
+        hint = e2e3["cores"]["divergent"]["hint"]
+        self.assertIn("排查微架构瓶颈", hint)
+        self.assertNotIn("刷分", hint)
+        self.assertNotIn("作弊", hint)
+        self.assertNotIn("Spearman", md3)
+
+        sc3 = format_pr_scorecard.render_scorecard(cmp3, "divergent")
+        self.assertIn("Δ_e2e = 60.0%", sc3)
+        self.assertIn("排查微架构瓶颈", sc3)
+        self.assertNotIn("刷分", sc3)
+
+        # 2) 5 颗正式核（>= 5）：计算精确 Spearman ρ 并在 Markdown / HTML / Scorecard 中展示
+        cfgs5 = [_make_cfg(f"core_{i}") for i in range(5)]
+        # overall 单调递增 (100, 125, 166.7, 200, 250)，e2e 同步单调递增 -> Spearman ρ = 1.0
+        cyc_list = [1000, 800, 600, 500, 400]
+        res5 = [
+            _build_track_results(compute_cycles=[c], control_cycles=[c], memory_cycles=[c], e2e_cycles=[c, c])
+            for c in cyc_list
+        ]
+        md5, cmp5 = runner.build_comparison_report(cfgs5, res5)
+        e2e5 = cmp5["e2e_consistency"]
+        self.assertTrue(e2e5["spearman_eligible"])
+        self.assertEqual(e2e5["formal_sample_count"], 5)
+        self.assertAlmostEqual(e2e5["spearman_rho"], 1.0, places=4)
+        self.assertIn("Spearman ρ", md5)
+        self.assertIn("1.0000", md5)
+
+        sc5 = format_pr_scorecard.render_scorecard(cmp5, "core_4")
+        self.assertIn("Spearman", sc5)
+        with tempfile.TemporaryDirectory() as td:
+            cmp_p = Path(td) / "cmp5.json"
+            html_p = Path(td) / "rep5.html"
+            cmp_p.write_text(json.dumps(cmp5, ensure_ascii=False), encoding="utf-8")
+            report.generate_report_file(cmp_p, html_p, enable_history=False)
+            html5 = html_p.read_text(encoding="utf-8")
+            self.assertIn("端到端一致性微架构诊断", html5)
+            self.assertIn("Spearman", html5)
+            node_bin = shutil.which("node") or shutil.which("node.exe")
+            if node_bin:
+                js_blocks = [
+                    body
+                    for attrs, body in re.findall(r"<script([^>]*)>(.*?)</script>", html5, re.S | re.I)
+                    if not re.search(r'type=["\']application/json["\']', attrs, re.I)
+                ]
+                subprocess.run(
+                    [node_bin, "-e", "const fs=require('fs'),vm=require('vm');new vm.Script(fs.readFileSync(0,'utf8'));"],
+                    input="\n".join(js_blocks),
+                    text=True,
+                    check=True,
+                )
+
+        # 3) 反向单调验证 Spearman ρ = -1.0 以及并列秩稳定性
+        self.assertAlmostEqual(runner._compute_spearman_rho([1, 2, 3, 4, 5], [5, 4, 3, 2, 1]), -1.0, places=4)
+        rho_ties = runner._compute_spearman_rho([100, 100, 80, 60, 40], [100, 100, 80, 60, 40])
+        self.assertAlmostEqual(rho_ties, 1.0, places=4)
+
+
 if __name__ == "__main__":
     unittest.main()

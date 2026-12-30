@@ -317,6 +317,8 @@ class TestRunnerCoreLogic(unittest.TestCase):
         pico_out = "Executed cycles: 123456\nBus stall cycles: total=548100\n"
         c1 = runner.parse_sim_microarch_counters(pico_out)
         self.assertEqual(c1["bus_wait_cycles"], 548100)
+        self.assertIsNone(c1["ibus_stall_cycles"])
+        self.assertIsNone(c1["dbus_stall_cycles"])
         self.assertIsNone(c1["stall_cycles"])
         self.assertIsNone(c1["flush_events"])
 
@@ -328,11 +330,22 @@ class TestRunnerCoreLogic(unittest.TestCase):
         )
         c2 = runner.parse_sim_microarch_counters(vex_out)
         self.assertEqual(c2["bus_wait_cycles"], 200)
+        self.assertEqual(c2["ibus_stall_cycles"], 120)
+        self.assertEqual(c2["dbus_stall_cycles"], 80)
         self.assertEqual(c2["stall_cycles"], 45)
         self.assertEqual(c2["flush_events"], 12)
 
         c3 = runner.parse_sim_microarch_counters("Executed cycles: 100\n")
-        self.assertEqual(c3, {"bus_wait_cycles": None, "stall_cycles": None, "flush_events": None})
+        self.assertEqual(
+            c3,
+            {
+                "bus_wait_cycles": None,
+                "ibus_stall_cycles": None,
+                "dbus_stall_cycles": None,
+                "stall_cycles": None,
+                "flush_events": None,
+            },
+        )
 
     def test_deserialize_result_backward_compat(self) -> None:
         legacy_raw = {
@@ -2379,6 +2392,46 @@ class TestBuildDefinesFingerprintsAndKernelDensity(unittest.TestCase):
 
         # 3) 注入宏通过 Docker 沙箱白名单校验
         self.assertEqual(sandbox.validate_extra_cflags("-DBENCH_MMIO_MEMSYNC"), "-DBENCH_MMIO_MEMSYNC")
+
+    def test_isa_cycle_scale_non_m_timeout_only_preserves_anticheat_thresholds(self) -> None:
+        base = runner.load_core_config("picorv32")
+        rv32i_cfg = copy.deepcopy(base)
+        rv32i_cfg.name = "rv32i_core"
+        rv32i_cfg.isa_extensions = {"I", "Zicntr"}
+
+        compute_doc = {"suite": "bench", "perf_track": "compute", "coverage": {"dimensions": ["alu", "mul_div"]}}
+        mem_doc = {"suite": "bench", "perf_track": "memory", "coverage": {"dimensions": ["load_store"]}}
+        func_doc = {"suite": "custom", "coverage": {"dimensions": ["alu"]}}
+
+        # 具备 M 扩展的核严格保持 1.0（零变动）
+        self.assertEqual(runner.compute_isa_cycle_scale(base, compute_doc), 1.0)
+        self.assertEqual(runner.compute_isa_cycle_scale(base, mem_doc), 1.0)
+        self.assertEqual(runner.compute_isa_cycle_scale(base, func_doc), 1.0)
+
+        # 纯 RV32I 无 M 核对计算/含 mul_div 基准缩放 8.0x 防软乘除超时，其他性能 2.0x，功能 1.5x
+        self.assertEqual(runner.compute_isa_cycle_scale(rv32i_cfg, compute_doc), 8.0)
+        self.assertEqual(runner.compute_isa_cycle_scale(rv32i_cfg, mem_doc), 2.0)
+        self.assertEqual(runner.compute_isa_cycle_scale(rv32i_cfg, func_doc), 1.5)
+
+        # 确认防作弊比例红线绝不因非 M 核超时缩放而放松
+        bad_err = runner.verify_host_timer_integrity(
+            reported_cycles=1_000_000,
+            micro_cnt={
+                "executed_cycles": 1_500_000,
+                "host_timer_reads": 2,
+                "host_timer_span": 1_000_000,
+                "host_timer_samples": [400_000, 1_400_000],
+            },
+            cycles_source="mmio_timer",
+            suite="bench",
+            require_host_telemetry=True,
+            overhead_scale=1.0,
+            max_pre_cycles=500_000,
+            max_pre_ratio=0.10,
+            max_overhead_ratio=0.15,
+        )
+        self.assertIsNotNone(bad_err)
+        self.assertIn("ANTI_CHEAT", bad_err)
 
 
 if __name__ == "__main__":

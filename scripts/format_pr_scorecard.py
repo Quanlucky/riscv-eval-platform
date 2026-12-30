@@ -278,10 +278,43 @@ def render_scorecard(
         ]
 
     e2e_score = (target_lb.get("perf_track_scores") or {}).get("e2e_ref")
+    e2e_total = ((target_lb.get("perf_track_details") or {}).get("e2e_ref") or {}).get("total")
+    e2e_cnt_s = f"{e2e_total} 项" if e2e_total else "多款"
+    e2e_div = target_lb.get("e2e_divergence_pct")
+    e2e_signed = target_lb.get("e2e_signed_delta_pct")
+    e2e_notice = bool(target_lb.get("e2e_divergence_notice"))
+    e2e_hint = target_lb.get("e2e_divergence_hint")
+    e2e_cons = cmp_doc.get("e2e_consistency") if isinstance(cmp_doc.get("e2e_consistency"), dict) else None
     e2e_row = []
     if e2e_score is not None:
+        div_tail = ""
+        if e2e_div is not None:
+            sgn = "+" if (e2e_signed or 0.0) >= 0 else ""
+            div_tail = f"；相对三赛道偏离 `Δ_e2e = {float(e2e_div):.1f}%` ({sgn}{float(e2e_signed or 0.0):.1f}%)"
+            if e2e_notice:
+                div_tail += " ℹ️"
+        if e2e_cons and e2e_cons.get("spearman_eligible") and e2e_cons.get("spearman_rho") is not None:
+            div_tail += f"；多核 Spearman `ρ = {float(e2e_cons['spearman_rho']):.4f}` (n={e2e_cons.get('formal_sample_count')})"
         e2e_row = [
-            f"| **端到端参考组 (`e2e_ref`)** | {_fmt_score_vs_100(e2e_score)} | 基线 `{baseline}` = **`100.0`**（不计权） | 4 项端到端混合负载聚合参考，不参与主榜加权，用于交叉校验三赛道排名 |"
+            f"| **端到端参考组 (`e2e_ref`)** | {_fmt_score_vs_100(e2e_score)} | 基线 `{baseline}` = **`100.0`**（不计权） | {e2e_cnt_s}端到端混合负载聚合参考，不参与主榜加权{div_tail} |"
+        ]
+    e2e_notice_block = (
+        ["", f"> {e2e_hint}"]
+        if (e2e_notice and isinstance(e2e_hint, str) and e2e_hint.strip())
+        else []
+    )
+
+    hf_tot = int(target_lb.get("hidden_func_total_count") or 0)
+    hf_pass = int(target_lb.get("hidden_func_pass_count") or 0)
+    hf_skip = int(target_lb.get("hidden_func_skip_count") or 0)
+    hf_fail = int(target_lb.get("hidden_func_fail_count") or 0)
+    hf_den = max(0, hf_tot - hf_skip)
+    hf_row = []
+    if hf_tot > 0:
+        hf_pct = round(100.0 * hf_pass / hf_den, 1) if hf_den > 0 else None
+        hf_status = "✅ 全通" if (hf_fail == 0 and hf_den > 0 and hf_pass == hf_den) else f"❌ 失败 {hf_fail} 项"
+        hf_row = [
+            f"| **🔒 L1.5 隐藏功能门禁 (`hidden_func`)** | {_fmt_score_vs_100(hf_pct, is_capped_100=True)} | **0/1 防过拟合硬门禁** | 隐藏功能测试 `{hf_pass} / {hf_den}` 通过（{hf_status}，不暴露单题名与签名明细） |"
         ]
 
     overall_val = target_lb.get("overall_perf_score") if target_lb.get("overall_perf_score") is not None else target_lb.get("composite_score")
@@ -297,6 +330,7 @@ def render_scorecard(
         f"- **合规认证与上榜状态**：{cert_badge}",
         *([profile_line] if profile_line else []),
         *stage_notice,
+        *e2e_notice_block,
         "",
         "### 一、总分与多目标画像总览",
         "",
@@ -304,7 +338,8 @@ def render_scorecard(
         "| :--- | :---: | :---: | :--- |",
         f"| {composite_label} | {_fmt_score_vs_100(overall_val)} | 基线 `{baseline}` = **`100.0`**（无上限） | {composite_note} |",
         *min_track_row,
-        f"| **L1 功能合规门禁 (`Gate`)** | {_fmt_score_vs_100(target_lb.get('compliance_score'), is_capped_100=True)} | **0/1 硬门禁（不计总分权重）** | L1 兼容功能测试 `{func_pass_cnt} / {func_compat_den}` 通过（100% 通过方可 `CERTIFIED` 正式上榜并参与帕累托前沿） |",
+        f"| **L1 功能合规门禁 (`Gate`)** | {_fmt_score_vs_100(target_lb.get('compliance_score'), is_capped_100=True)} | **0/1 硬门禁（不计总分权重）** | 全部兼容功能测试 `{func_pass_cnt} / {func_compat_den}` 通过（100% 通过方可 `CERTIFIED` 正式上榜并参与帕累托前沿） |",
+        *hf_row,
         f"| **代码密度 (`Density`, 独立)** | {_fmt_score_vs_100(target_lb.get('code_density_score'))} | 基线 `{baseline}` = **`100.0`**（不计权） | {density_note} |",
         *e2e_row,
         f"| {cm_row_lbl} | {_fmt_cm(target_lb)} | 基线 `{baseline}` = {_fmt_cm(base_lb)} `CoreMark/MHz` | MMIO 计时周期级仿真估算值（单列参考，不参与加权，非 EEMBC ≥10s 官方申报成绩） |",
@@ -410,6 +445,33 @@ def render_scorecard(
                 "",
                 f"- 片上零等待 (`lat=0`)：{id_sc} · 片外延迟 (`lat={d_cyc}`)：{dl_sc} · 几何合成访存分：{sy_sc} · 片外降速敏感度 (`delayed/ideal`)：{sd_rt}",
             ])
+
+        de_track = cmp_doc.get("dual_env_cache_track")
+        if isinstance(de_track, dict) and de_track.get("entries"):
+            ce_delay = de_track.get("memory_delay_cycles") or mem_delay_cycles or 6
+            lines.extend([
+                "",
+                f"#### 🧭 片上 vs 片外 / 缓存效益独立双环境分榜（共 {de_track.get('total', 0)} 项 · 独立展示不改变三赛道主榜权重）",
+                "",
+                f"| 处理器核 | Cache | 片上 (`lat=0`) | 片外 (`lat={ce_delay}`) | 名次变化 | 保持率 | 总线停顿归因 (`i_axi` / `d_axi`) |",
+                "| :--- | :---: | ---: | ---: | :---: | ---: | :--- |",
+            ])
+            for ce in de_track["entries"]:
+                mark_ce = " 👈" if ce.get("core") == target_core else ""
+                i_cell = f"**{ce['ideal_score']:.1f}**" + (f" (#{ce['ideal_rank']})" if ce.get("ideal_rank") else "") if ce.get("ideal_score") is not None else "-"
+                d_cell = f"**{ce['delayed_score']:.1f}**" + (f" (#{ce['delayed_rank']})" if ce.get("delayed_rank") else "") if ce.get("delayed_score") is not None else "-"
+                rd = ce.get("rank_delta")
+                rd_cell = (f"⬆️ +{rd}" if rd > 0 else (f"⬇️ {rd}" if rd < 0 else "➖ 0")) if rd is not None else "-"
+                ret_cell = f"**{ce['retention_pct']:.1f}%**" if ce.get("retention_pct") is not None else "-"
+                if ce.get("ibus_stall_share_pct") is not None and ce.get("dbus_stall_share_pct") is not None:
+                    st_cell = f"`i_axi` {ce['ibus_stall_share_pct']:.1f}% / `d_axi` {ce['dbus_stall_share_pct']:.1f}%"
+                elif ce.get("delayed_bus_wait_cycles") is not None:
+                    st_cell = f"单口总线 (`{ce['delayed_bus_wait_cycles']:,}`)"
+                else:
+                    st_cell = "-"
+                lines.append(
+                    f"| `{ce.get('core')}`{mark_ce} | {_sanitize_md_inline(ce.get('cache_label', '无 Cache'), 32)} | {i_cell} | {d_cell} | {rd_cell} | {ret_cell} | {st_cell} |"
+                )
 
         if len(scored_tracks) >= 2:
             scored_tracks.sort(key=lambda x: x[0], reverse=True)

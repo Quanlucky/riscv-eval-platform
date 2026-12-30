@@ -93,3 +93,19 @@ python3 platform/runner.py --core picorv32 --filter '^m_edge$'
 python3 scripts/check_sensitive_files.py --mode git
 python3 platform/validate_schema.py cores/*/core.yaml platform/suites/*.yaml bench/*/*/test.yaml
 ```
+
+## 8. 外部输入校验、双环境延迟、端到端诊断与非 M 核缩放说明
+
+1. **外部输入与宿主机内存/签名校验（含沙箱参考答案物理遮蔽）**
+   - 自编测试可在 `test.yaml` 中声明 `inputs:`（仿真启动前经 `--load-data` 加载至 `0x0014_0000` 可缓存数据区）与 `check.mode: memory_compare` 或 `signature`（停机后经 `--dump-mem` 导出 `0x0018_0000` 结果区，在宿主机比对黄金文件）。
+   - 参考答案建议统一放在测试目录下的 `expected/` 子目录；当启用 `--sandbox docker` 时，`platform/sandbox.py` 会对容器内 `expected/` 叠加只读空 `tmpfs`（以及对根层单文件参考答案挂载只读 0 字节遮罩），从内核挂载层阻断被测仿真进程读取参考答案。
+2. **独立 I/D 总线延迟消融与独立双环境/缓存效益分榜**
+   - 统一 AXI4/SRAM 仿真底座支持 `--ibus-latency <N>` 与 `--dbus-latency <N>`（缺省继承 `--mem-latency`），调度器自动解析并落库 `ibus_stall_cycles` 与 `dbus_stall_cycles`，用于量化区分取指停顿与数据访存停顿。
+   - 在 `test.yaml` 中标记 `dual_env_cache_track: true` 的性能基准会自动纳入独立双环境/缓存效益分榜（所有核均必跑 `lat=0` 片上零等待与 `lat=N` 片外延迟，并排展示两套排名、名次反转 `Δ`、性能保持率与 `i_axi`/`d_axi` 停顿占比），严格不改变计算/控制/访存三赛道等权主榜公式。
+3. **隐藏功能与隐藏性能拆分汇总及门禁脱敏**
+   - 挂载外部私有测试集时，`runner.py` 显式拆分 `hidden_func`（纳入 `CERTIFIED`/`DISQUALIFIED` 准入硬门禁）与 `hidden_perf`（分赛道性能统计），避免隐藏功能用例混入隐藏性能汇总；开启 `--gate-func` 时，若隐藏功能项失败则自动拦停后续性能组，且终端日志与报告中仅输出脱敏聚合计数 `hidden_func (N)`。
+4. **端到端一致性中性微架构诊断（`Δ_e2e` 与 Spearman `ρ`）**
+   - 当对比报告同时包含三赛道合成总分与端到端参考组 (`e2e_ref`) 时，自动计算偏离率 `Δ_e2e = |S_overall - S_e2e_ref| / S_e2e_ref × 100%`；若 `Δ_e2e > 25%`，输出中性微架构排查提示引导结合双环境与各赛道分定位瓶颈。仅当参与对比的正式核数 `≥ 5` 时展示 Spearman 秩相关系数 `ρ`，避免小样本统计噪声。
+5. **纯 `RV32I`（无 `M` 扩展）仿真周期超时缩放**
+   - 对于未声明硬件 `M` 扩展（依赖软件 `__mulsi3`/`__divsi3`）的核，`runner.py` 自动按 `compute_isa_cycle_scale()` 放大 `run.max_cycles` 防止超时（计算/含乘除负载 `8.0×`、其他性能 `2.0×`、功能 `1.5×`），但**绝不放宽** `verify_host_timer_integrity()` 的起停表前后非计时窗口比例红线。
+

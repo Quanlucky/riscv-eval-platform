@@ -188,6 +188,97 @@ class TestDockerCommandBuilder(unittest.TestCase):
             self.assertFalse(any(m.endswith(":/bench_ext:ro") for m in mount_vals))
             self.assertFalse(any("other_secret_benchmark" in m for m in mount_vals))
 
+    def test_expected_dir_and_reference_files_are_physically_masked_in_sandbox(self) -> None:
+        """断言容器内绝对无法读取 expected/ 目录及 check.expected_file / check.signature_ref 参考答案。"""
+        with tempfile.TemporaryDirectory(prefix="sb_mask_exp_") as td:
+            root = Path(td).resolve()
+            ext_test = root / "ext_suite" / "secret_sig_bench"
+            (ext_test / "expected").mkdir(parents=True)
+            (ext_test / "secret_sig_bench.c").write_text("int main(){return 0;}\n", encoding="utf-8")
+            (ext_test / "input.bin").write_bytes(b"\x01\x02\x03\x04")
+            (ext_test / "expected" / "expected.sig").write_text("deadbeef\ncafebabe\n", encoding="utf-8")
+            (ext_test / "legacy_expected.dat").write_bytes(b"\xaa\xbb\xcc\xdd")
+            empty_mask = root / ".empty_mask"
+            empty_mask.write_bytes(b"")
+            sim_file = root / "Vpicorv32_soc"
+            sim_file.write_bytes(b"\x7fELF")
+            out_root = root / "out"
+            out_root.mkdir()
+
+            cmd, _ = sb.build_docker_test_cmd(
+                cfg=sb.SandboxConfig(mode="docker"),
+                repo_root=REPO_ROOT,
+                run_script=REPO_ROOT / "flow" / "run_picorv32.sh",
+                test_dir=ext_test,
+                test_name="secret_sig_bench",
+                scaled_cycles=200000,
+                work_out_root=out_root,
+                core_name="picorv32",
+                core_env={},
+                exec_env={
+                    "PICORV32_SIM": str(sim_file),
+                    "LOAD_DATA": f"{ext_test / 'input.bin'}@0x00140000",
+                },
+                masked_rel_paths=("expected/expected.sig", "legacy_expected.dat"),
+                empty_mask_file=empty_mask,
+            )
+            # 1) expected/ 子目录必须用只读空 tmpfs 物理遮蔽，且排在 test_dir 挂载之后
+            expected_tmpfs = "--tmpfs=/bench_ext/secret_sig_bench/expected:ro,nosuid,nodev,mode=0555,size=1m"
+            self.assertIn(expected_tmpfs, cmd)
+            test_mount_idx = next(
+                i for i in range(len(cmd) - 1) if cmd[i] == "-v" and cmd[i + 1].endswith(":/bench_ext/secret_sig_bench:ro")
+            )
+            self.assertGreater(cmd.index(expected_tmpfs), test_mount_idx)
+
+            # 2) 位于 test_dir 根层的 legacy_expected.dat 必须被空文件只读遮蔽
+            mount_vals = [cmd[i + 1] for i in range(len(cmd) - 1) if cmd[i] == "-v"]
+            self.assertTrue(any(m.endswith(":/bench_ext/secret_sig_bench/legacy_expected.dat:ro") for m in mount_vals))
+
+            # 3) LOAD_DATA 严禁引用 expected/ 目录或任何参考答案文件
+            with self.assertRaises(ValueError):
+                sb.build_docker_test_cmd(
+                    cfg=sb.SandboxConfig(mode="docker"),
+                    repo_root=REPO_ROOT,
+                    run_script=REPO_ROOT / "flow" / "run_picorv32.sh",
+                    test_dir=ext_test,
+                    test_name="secret_sig_bench",
+                    scaled_cycles=200000,
+                    work_out_root=out_root,
+                    core_name="picorv32",
+                    core_env={},
+                    exec_env={
+                        "PICORV32_SIM": str(sim_file),
+                        "LOAD_DATA": f"{ext_test / 'expected' / 'expected.sig'}@0x00140000",
+                    },
+                    masked_rel_paths=("expected/expected.sig",),
+                    empty_mask_file=empty_mask,
+                )
+
+            # 4) runner.run_one 调用 run_test_in_docker_sandbox 时自动透传 expected_file / signature_ref
+            import yaml  # noqa: PLC0415
+
+            sig_yaml = REPO_ROOT / "bench" / "custom" / "sig_stream" / "test.yaml"
+            sig_doc = yaml.safe_load(sig_yaml.read_text(encoding="utf-8"))
+            captured_kwargs: dict[str, object] = {}
+
+            def fake_run_sb(**kwargs):
+                captured_kwargs.update(kwargs)
+                return sb.SandboxExecResult(returncode=1, stdout="", stderr="mock")
+
+            core_cfg = runner.load_core_config("picorv32")
+            with mock.patch("runner.run_test_in_docker_sandbox", side_effect=fake_run_sb):
+                runner.run_one(
+                    sig_yaml,
+                    sig_doc,
+                    core_cfg,
+                    out_root,
+                    30.0,
+                    no_run=False,
+                    ibex_trace=False,
+                    sandbox_cfg=sb.SandboxConfig(mode="docker"),
+                )
+            self.assertEqual(captured_kwargs.get("masked_rel_paths"), ("expected.sig",))
+
     def test_missing_sim_binary_raises_clear_error(self) -> None:
         with tempfile.TemporaryDirectory(prefix="sb_nosim_") as td:
             out_root = Path(td) / "out"
