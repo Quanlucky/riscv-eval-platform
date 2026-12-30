@@ -278,10 +278,25 @@ def render_scorecard(
         ]
 
     e2e_score = (target_lb.get("perf_track_scores") or {}).get("e2e_ref")
+    e2e_total = ((target_lb.get("perf_track_details") or {}).get("e2e_ref") or {}).get("total")
+    e2e_cnt_s = f"{e2e_total} 项" if e2e_total else "多款"
     e2e_row = []
     if e2e_score is not None:
         e2e_row = [
-            f"| **端到端参考组 (`e2e_ref`)** | {_fmt_score_vs_100(e2e_score)} | 基线 `{baseline}` = **`100.0`**（不计权） | 4 项端到端混合负载聚合参考，不参与主榜加权，用于交叉校验三赛道排名 |"
+            f"| **端到端参考组 (`e2e_ref`)** | {_fmt_score_vs_100(e2e_score)} | 基线 `{baseline}` = **`100.0`**（不计权） | {e2e_cnt_s}端到端混合负载聚合参考，不参与主榜加权，用于交叉校验三赛道排名 |"
+        ]
+
+    hf_tot = int(target_lb.get("hidden_func_total_count") or 0)
+    hf_pass = int(target_lb.get("hidden_func_pass_count") or 0)
+    hf_skip = int(target_lb.get("hidden_func_skip_count") or 0)
+    hf_fail = int(target_lb.get("hidden_func_fail_count") or 0)
+    hf_den = max(0, hf_tot - hf_skip)
+    hf_row = []
+    if hf_tot > 0:
+        hf_pct = round(100.0 * hf_pass / hf_den, 1) if hf_den > 0 else None
+        hf_status = "✅ 全通" if (hf_fail == 0 and hf_den > 0 and hf_pass == hf_den) else f"❌ 失败 {hf_fail} 项"
+        hf_row = [
+            f"| **🔒 L1.5 隐藏功能门禁 (`hidden_func`)** | {_fmt_score_vs_100(hf_pct, is_capped_100=True)} | **0/1 防过拟合硬门禁** | 隐藏功能测试 `{hf_pass} / {hf_den}` 通过（{hf_status}，不暴露单题名与签名明细） |"
         ]
 
     overall_val = target_lb.get("overall_perf_score") if target_lb.get("overall_perf_score") is not None else target_lb.get("composite_score")
@@ -304,7 +319,8 @@ def render_scorecard(
         "| :--- | :---: | :---: | :--- |",
         f"| {composite_label} | {_fmt_score_vs_100(overall_val)} | 基线 `{baseline}` = **`100.0`**（无上限） | {composite_note} |",
         *min_track_row,
-        f"| **L1 功能合规门禁 (`Gate`)** | {_fmt_score_vs_100(target_lb.get('compliance_score'), is_capped_100=True)} | **0/1 硬门禁（不计总分权重）** | L1 兼容功能测试 `{func_pass_cnt} / {func_compat_den}` 通过（100% 通过方可 `CERTIFIED` 正式上榜并参与帕累托前沿） |",
+        f"| **L1 功能合规门禁 (`Gate`)** | {_fmt_score_vs_100(target_lb.get('compliance_score'), is_capped_100=True)} | **0/1 硬门禁（不计总分权重）** | 全部兼容功能测试 `{func_pass_cnt} / {func_compat_den}` 通过（100% 通过方可 `CERTIFIED` 正式上榜并参与帕累托前沿） |",
+        *hf_row,
         f"| **代码密度 (`Density`, 独立)** | {_fmt_score_vs_100(target_lb.get('code_density_score'))} | 基线 `{baseline}` = **`100.0`**（不计权） | {density_note} |",
         *e2e_row,
         f"| {cm_row_lbl} | {_fmt_cm(target_lb)} | 基线 `{baseline}` = {_fmt_cm(base_lb)} `CoreMark/MHz` | MMIO 计时周期级仿真估算值（单列参考，不参与加权，非 EEMBC ≥10s 官方申报成绩） |",

@@ -6055,9 +6055,32 @@ body {
         </div>`;
       }
 
+      let hiddenFuncHtml = "";
+      const hasHidFunc = lb.some(e => (e.hidden_func_total_count || 0) > 0);
+      if (hasHidFunc) {
+        const hfChips = CORES.map(cn => {
+          const e = lb.find(x => x.core === cn) || {};
+          const tot = e.hidden_func_total_count || 0;
+          const pas = e.hidden_func_pass_count || 0;
+          const skp = e.hidden_func_skip_count || 0;
+          const fal = e.hidden_func_fail_count || 0;
+          const den = Math.max(0, tot - skp);
+          const ok = fal === 0 && den > 0 && pas === den;
+          const col = ok ? "#16a34a" : (fal > 0 ? "#dc2626" : "var(--text-soft)");
+          const icon = ok ? "✅" : (fal > 0 ? "❌" : "ℹ️");
+          return `<span style="display:inline-flex;align-items:center;gap:4px;padding:3px 8px;border-radius:6px;background:var(--bg-muted);border:1px solid var(--border);font-size:11.5px;margin-right:6px;">
+            <span class="core-dot" style="background:${CORE_COLOR[cn]};"></span><b>${esc(cn)}</b>: <span style="color:${col};font-weight:700;">${icon} ${pas}/${den}</span>${skp > 0 ? ` <span style="color:var(--text-soft);">(跳过 ${skp})</span>` : ""}
+          </span>`;
+        }).join("");
+        hiddenFuncHtml = `<div style="margin-bottom:12px;padding:8px 10px;border-radius:8px;background:var(--card-bg);border:1px solid var(--border);">
+          <div style="font-size:12px;font-weight:700;margin-bottom:6px;color:var(--text);">🔒 L1.5 隐藏功能防过拟合门禁 (<code>hidden_func</code> · 零单题泄露)</div>
+          <div style="display:flex;flex-wrap:wrap;gap:6px;">${hfChips}</div>
+        </div>`;
+      }
+
       const radarHtml = renderTrackRadarSvg(lb);
       const tableHtml = `<div class="table-wrap"><table class="data-table"><thead><tr><th class="left">性能赛道</th>${headCols}</tr></thead><tbody>${bodyRows}</tbody></table></div>`;
-      body.innerHTML = (radarHtml
+      body.innerHTML = hiddenFuncHtml + (radarHtml
         ? `<div class="track-viz-grid"><div>${radarHtml}</div><div>${tableHtml}</div></div>`
         : tableHtml) + dualMemHtml + dualEnvHtml;
       return;
@@ -6066,11 +6089,20 @@ body {
     const hTracks = hs?.tracks || {};
     const activeSingle = trackMeta.filter(tm => (hTracks[tm.key]?.total || 0) > 0);
     const ceSingle = hs?.dual_env_cache_summary;
-    if (!activeSingle.length && !ceSingle) {
+    const hfSingle = hs?.hidden_func;
+    const hasHfSingle = Boolean(hfSingle && (hfSingle.total || 0) > 0);
+    if (!activeSingle.length && !ceSingle && !hasHfSingle) {
       card.style.display = "none";
       return;
     }
     card.style.display = "";
+    let hfSingleHtml = "";
+    if (hasHfSingle) {
+      const hfDen = Math.max(0, (hfSingle.total || 0) - (hfSingle.skip || 0) - (hfSingle.gated || 0));
+      const hfPct = hfSingle.compat_pass_rate_pct != null ? `${Number(hfSingle.compat_pass_rate_pct).toFixed(1)}%` : "-";
+      const hfCol = (hfSingle.fail || 0) === 0 ? "#16a34a" : "#dc2626";
+      hfSingleHtml = `<div style="margin-bottom:10px;font-size:12px;color:var(--text);">🔒 <b>L1.5 隐藏功能防过拟合门禁 (<code>hidden_func</code>)</b>：兼容通过 <b style="color:${hfCol};">${hfSingle.pass ?? 0}/${hfDen} (${hfPct})</b> · 失败 <b>${hfSingle.fail ?? 0}</b> · 跳过 ${hfSingle.skip ?? 0}（零单题细节泄露）</div>`;
+    }
     const rowsHtml = activeSingle.map(tm => {
       const tb = hTracks[tm.key];
       const pct = tb.compat_pass_rate_pct != null ? `${Number(tb.compat_pass_rate_pct).toFixed(1)}%` : "-";
@@ -6086,7 +6118,10 @@ body {
         : (ceSingle.delayed_bus_wait_cycles != null ? ` · 单口总线停顿 ${Number(ceSingle.delayed_bus_wait_cycles).toLocaleString()} 拍` : "");
       ceSingleHtml = `<div style="margin-top:12px;font-size:12px;color:var(--text-soft);">🧭 <b>独立双环境缓存赛道</b>（共 ${ceSingle.total ?? 0} 项 · <code>lat=0</code> vs <code>lat=${ceSingle.memory_delay_cycles ?? 6}</code>）：片外通过 <b>${ceSingle.delayed_pass ?? 0}/${ceSingle.total ?? 0}</b> · 性能保持率 <b>${ceSingle.retention_pct != null ? Number(ceSingle.retention_pct).toFixed(1) + "%" : "-"}</b>（降速 ${ceSingle.slowdown_ratio != null ? Number(ceSingle.slowdown_ratio).toFixed(2) + "×" : "-"}）${esc(stallTxt)}</div>`;
     }
-    body.innerHTML = `<div class="table-wrap"><table class="data-table"><thead><tr><th class="left">性能赛道</th><th>通过</th><th>失败</th><th>跳过</th><th>总计</th><th>通过率</th></tr></thead><tbody>${rowsHtml}</tbody></table></div>` + ceSingleHtml;
+    const tablePart = activeSingle.length
+      ? `<div class="table-wrap"><table class="data-table"><thead><tr><th class="left">性能赛道</th><th>通过</th><th>失败</th><th>跳过</th><th>总计</th><th>通过率</th></tr></thead><tbody>${rowsHtml}</tbody></table></div>`
+      : "";
+    body.innerHTML = hfSingleHtml + tablePart + ceSingleHtml;
   }
 
   // Initial render

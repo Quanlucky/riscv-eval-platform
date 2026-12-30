@@ -775,23 +775,29 @@ def _sanitize_gate_info(
                 pub_items = [str(x) for x in out[k] if str(x) not in alias_map]
                 hid_cnt = sum(1 for x in out[k] if str(x) in alias_map)
                 if hid_cnt > 0:
-                    pub_items.append(f"hidden ({hid_cnt} items)")
+                    lbl = f"hidden_func ({hid_cnt})" if k == "failed_func_tests" else f"hidden_perf ({hid_cnt})"
+                    pub_items.append(lbl)
                 out[k] = pub_items
     return out
 
 
 def compute_hidden_perf_summary(results: list[TestResult]) -> dict:
-    """汇总隐藏评测集的总体及四赛道通过/失败统计（绝不含单题名或单题周期指纹）。"""
+    """汇总隐藏评测集的总体及分赛道通过/失败统计，显式拆分 hidden_func 与 hidden_perf（绝不含单题名或单题周期指纹）。"""
     hid = [r for r in results if r.visibility == VIS_HIDDEN]
+    empty_bucket = {
+        "total": 0,
+        "pass": 0,
+        "fail": 0,
+        "skip": 0,
+        "gated": 0,
+        "compat_pass_rate_pct": None,
+    }
     if not hid:
         return {
             "has_hidden": False,
-            "total": 0,
-            "pass": 0,
-            "fail": 0,
-            "skip": 0,
-            "gated": 0,
-            "compat_pass_rate_pct": None,
+            **empty_bucket,
+            "hidden_func": {"has_hidden_func": False, **empty_bucket},
+            "hidden_perf": {"has_hidden_perf": False, **empty_bucket},
             "tracks": {},
             "failed_tracks": [],
         }
@@ -811,10 +817,15 @@ def compute_hidden_perf_summary(results: list[TestResult]) -> dict:
             "compat_pass_rate_pct": round(100.0 * p / denom, 1) if denom > 0 else None,
         }
 
+    hid_func = [r for r in hid if r.suite in FUNC_SUITES]
+    hid_perf = [r for r in hid if r.suite in PERF_SUITES]
+    func_bucket = _bucket(hid_func)
+    perf_bucket = _bucket(hid_perf)
+
     tracks: dict[str, dict] = {}
     failed_tracks: list[str] = []
     for trk in PERF_TRACK_ORDER:
-        t_items = [r for r in hid if r.suite in PERF_SUITES and r.perf_track == trk]
+        t_items = [r for r in hid_perf if r.perf_track == trk]
         if t_items:
             tb = _bucket(t_items)
             if trk == "memory":
@@ -839,16 +850,15 @@ def compute_hidden_perf_summary(results: list[TestResult]) -> dict:
             tracks[trk] = tb
             if (tb["fail"] > 0 or tb["gated"] > 0) and trk not in failed_tracks:
                 failed_tracks.append(trk)
-    untracked_perf = [r for r in hid if r.suite in PERF_SUITES and r.perf_track not in VALID_PERF_TRACKS]
+    untracked_perf = [r for r in hid_perf if r.perf_track not in VALID_PERF_TRACKS]
     if untracked_perf:
         ub = _bucket(untracked_perf)
         tracks["other"] = ub
         if ub["fail"] > 0 or ub["gated"] > 0:
             failed_tracks.append("other")
 
-    overall = _bucket(hid)
-    mem_delay_vals = sorted({r.memory_delay_cycles for r in hid if r.memory_delay_cycles and r.memory_delay_cycles > 0})
-    cache_env_items = [r for r in hid if r.suite in PERF_SUITES and r.dual_env_cache_track]
+    mem_delay_vals = sorted({r.memory_delay_cycles for r in hid_perf if r.memory_delay_cycles and r.memory_delay_cycles > 0})
+    cache_env_items = [r for r in hid_perf if r.dual_env_cache_track]
     cache_env_summary: dict[str, Any] | None = None
     if cache_env_items:
         ce_delayed = [r for r in cache_env_items if r.memory_delay_cycles and r.memory_delay_cycles > 0]
@@ -884,7 +894,9 @@ def compute_hidden_perf_summary(results: list[TestResult]) -> dict:
             }
     return {
         "has_hidden": True,
-        **overall,
+        **perf_bucket,
+        "hidden_func": {"has_hidden_func": bool(hid_func), **func_bucket},
+        "hidden_perf": {"has_hidden_perf": bool(hid_perf), **perf_bucket},
         "memory_delay_cycles": mem_delay_vals[0] if mem_delay_vals else 0,
         "tracks": tracks,
         "failed_tracks": failed_tracks,
@@ -2113,6 +2125,14 @@ def evaluate_certification(
     func_pass = sum(1 for r in func_res if r.status == ST_PASS)
     func_skip = sum(1 for r in func_res if r.status == ST_SKIP)
     func_fail_cnt = sum(1 for r in func_res if r.status in FAIL_STATES)
+    pub_func_res = [r for r in func_res if r.visibility != VIS_HIDDEN]
+    hid_func_res = [r for r in func_res if r.visibility == VIS_HIDDEN]
+    pub_func_pass = sum(1 for r in pub_func_res if r.status == ST_PASS)
+    pub_func_skip = sum(1 for r in pub_func_res if r.status == ST_SKIP)
+    pub_func_fail = sum(1 for r in pub_func_res if r.status in FAIL_STATES)
+    hid_func_pass = sum(1 for r in hid_func_res if r.status == ST_PASS)
+    hid_func_skip = sum(1 for r in hid_func_res if r.status == ST_SKIP)
+    hid_func_fail = sum(1 for r in hid_func_res if r.status in FAIL_STATES)
     func_failed = _summarize_failed_names(
         func_res, include_hidden_rows=include_hidden_rows, alias_map=alias_map, hidden_kind="func"
     )
@@ -2156,6 +2176,14 @@ def evaluate_certification(
         "func_skip": func_skip,
         "func_fail": func_fail_cnt,
         "func_compat_rate_pct": func_compat_pct,
+        "public_func_total": len(pub_func_res),
+        "public_func_pass": pub_func_pass,
+        "public_func_skip": pub_func_skip,
+        "public_func_fail": pub_func_fail,
+        "hidden_func_total": len(hid_func_res),
+        "hidden_func_pass": hid_func_pass,
+        "hidden_func_skip": hid_func_skip,
+        "hidden_func_fail": hid_func_fail,
         "perf_total": len(perf_res),
         "perf_pass": perf_pass,
         "perf_skip": perf_skip,
@@ -2252,29 +2280,40 @@ def format_markdown_table(
     lines.append(f"- 6 态统计：总计 **{len(raw_results)}** | {stat_bits}")
 
     if hidden_summary["has_hidden"] and not include_hidden_rows:
-        lines.extend([
-            "",
-            "## 🔒 隐藏评测集按赛道聚合汇总（不输出单题明细与指纹）",
-            "",
-            "| 性能赛道 | 通过 | 失败 | 跳过 | 门禁跳过 | 总计 | 兼容通过率 |",
-            "| :--- | ---: | ---: | ---: | ---: | ---: | ---: |",
-        ])
+        hf_sub = hidden_summary.get("hidden_func") or {}
+        if hf_sub.get("total", 0) > 0:
+            hf_pct = f"{hf_sub['compat_pass_rate_pct']:.1f}%" if hf_sub.get("compat_pass_rate_pct") is not None else "-"
+            lines.extend([
+                "",
+                "## 🔒 L1.5 隐藏功能防过拟合门禁汇总（不输出单题名与签名明细）",
+                "",
+                f"- **隐藏功能门禁 (`hidden_func`)**：通过 `{hf_sub['pass']}` / 失败 `{hf_sub['fail']}` / 跳过 `{hf_sub['skip']}` / 总计 `{hf_sub['total']}`（兼容通过率 **{hf_pct}**）",
+            ])
         tracks_map = hidden_summary.get("tracks") or {}
-        if tracks_map:
-            for trk in (*PERF_TRACK_ORDER, "other"):
-                tb = tracks_map.get(trk)
-                if not tb:
-                    continue
-                lbl = PERF_TRACK_LABELS_ZH.get(trk, "其他隐藏性能 (Other)")
-                pct_s = f"{tb['compat_pass_rate_pct']:.1f}%" if tb["compat_pass_rate_pct"] is not None else "-"
+        hp_sub = hidden_summary.get("hidden_perf") or hidden_summary
+        if tracks_map or hp_sub.get("total", 0) > 0:
+            lines.extend([
+                "",
+                "## 🔒 隐藏性能评测集按赛道聚合汇总（不输出单题明细与指纹）",
+                "",
+                "| 性能赛道 | 通过 | 失败 | 跳过 | 门禁跳过 | 总计 | 兼容通过率 |",
+                "| :--- | ---: | ---: | ---: | ---: | ---: | ---: |",
+            ])
+            if tracks_map:
+                for trk in (*PERF_TRACK_ORDER, "other"):
+                    tb = tracks_map.get(trk)
+                    if not tb:
+                        continue
+                    lbl = PERF_TRACK_LABELS_ZH.get(trk, "其他隐藏性能 (Other)")
+                    pct_s = f"{tb['compat_pass_rate_pct']:.1f}%" if tb["compat_pass_rate_pct"] is not None else "-"
+                    lines.append(
+                        f"| {lbl} | {tb['pass']} | {tb['fail']} | {tb['skip']} | {tb['gated']} | {tb['total']} | {pct_s} |"
+                    )
+            else:
+                pct_s = f"{hp_sub['compat_pass_rate_pct']:.1f}%" if hp_sub.get("compat_pass_rate_pct") is not None else "-"
                 lines.append(
-                    f"| {lbl} | {tb['pass']} | {tb['fail']} | {tb['skip']} | {tb['gated']} | {tb['total']} | {pct_s} |"
+                    f"| 隐藏性能合计 | {hp_sub['pass']} | {hp_sub['fail']} | {hp_sub['skip']} | {hp_sub['gated']} | {hp_sub['total']} | {pct_s} |"
                 )
-        else:
-            pct_s = f"{hidden_summary['compat_pass_rate_pct']:.1f}%" if hidden_summary["compat_pass_rate_pct"] is not None else "-"
-            lines.append(
-                f"| 隐藏测试合计 | {hidden_summary['pass']} | {hidden_summary['fail']} | {hidden_summary['skip']} | {hidden_summary['gated']} | {hidden_summary['total']} | {pct_s} |"
-            )
 
     visible_results = sanitized_all if include_hidden_rows else [r for r in sanitized_all if r.visibility != VIS_HIDDEN]
     if visible_results:
@@ -2346,11 +2385,13 @@ def print_terminal_summary(
         pub_pct = f"{pub_s['compat_pass_rate_pct']:.1f}%" if pub_s["compat_pass_rate_pct"] is not None else "-"
         hid_pct = f"{hid_s['compat_pass_rate_pct']:.1f}%" if hid_s["compat_pass_rate_pct"] is not None else "-"
         hid_summary = compute_hidden_perf_summary(raw_results)
-        trk_bits = " ".join(
-            f"{tk}:{tb['pass']}/{tb['total']}"
-            for tk, tb in (hid_summary.get("tracks") or {}).items()
-        )
-        trk_tail = f" [{trk_bits}]" if trk_bits else ""
+        trk_parts: list[str] = []
+        hf_sub = hid_summary.get("hidden_func") or {}
+        if hf_sub.get("total", 0) > 0:
+            trk_parts.append(f"hidden_func:{hf_sub['pass']}/{hf_sub['total']}")
+        for tk, tb in (hid_summary.get("tracks") or {}).items():
+            trk_parts.append(f"{tk}:{tb['pass']}/{tb['total']}")
+        trk_tail = f" [{' '.join(trk_parts)}]" if trk_parts else ""
         print(
             f"VISIBILITY: PUBLIC={pub_s['pass']}/{pub_s['total']} ({pub_pct})  |  "
             f"HIDDEN={hid_s['pass']}/{hid_s['total']} ({hid_pct}){trk_tail} [anti-cheat redacted]"
@@ -2603,11 +2644,17 @@ def run_single_core(
         )
         results.extend(stage1_res)
 
-        failed_func = sorted(r.name for r in results if r.suite not in PERF_SUITES and r.status in FAIL_STATES)
+        failed_func_items = [r for r in results if r.suite not in PERF_SUITES and r.status in FAIL_STATES]
+        failed_func = sorted(r.name for r in failed_func_items)
         if failed_func:
-            reason_tail = ", ".join(failed_func[:3]) + ("..." if len(failed_func) > 3 else "")
+            pub_failed_func = sorted(r.name for r in failed_func_items if r.visibility != VIS_HIDDEN)
+            hid_failed_func_cnt = sum(1 for r in failed_func_items if r.visibility == VIS_HIDDEN)
+            safe_failed_labels = list(pub_failed_func) + (
+                [f"hidden_func ({hid_failed_func_cnt})"] if hid_failed_func_cnt > 0 else []
+            )
+            reason_tail = ", ".join(safe_failed_labels[:3]) + ("..." if len(safe_failed_labels) > 3 else "")
             print(
-                f"[GATE] {core_cfg.name}: 功能合规门禁 FAILED（失败 {len(failed_func)} 项: {', '.join(failed_func)}），"
+                f"[GATE] {core_cfg.name}: 功能合规门禁 FAILED（失败 {len(failed_func)} 项: {', '.join(safe_failed_labels)}），"
                 f"已中止并跳过耗时性能基准组（{len(perf_tasks)} 项）！"
             )
             for yp, doc in perf_tasks:
@@ -3954,6 +4001,14 @@ def build_comparison_report(
                 "func_skip_count": cert["func_skip"],
                 "func_fail_count": cert["func_fail"],
                 "func_total_count": cert["func_total"],
+                "public_func_pass_count": cert["public_func_pass"],
+                "public_func_skip_count": cert["public_func_skip"],
+                "public_func_fail_count": cert["public_func_fail"],
+                "public_func_total_count": cert["public_func_total"],
+                "hidden_func_pass_count": cert["hidden_func_pass"],
+                "hidden_func_skip_count": cert["hidden_func_skip"],
+                "hidden_func_fail_count": cert["hidden_func_fail"],
+                "hidden_func_total_count": cert["hidden_func_total"],
                 "perf_pass_count": cert["perf_pass"],
                 "perf_gated_count": cert["perf_gated"],
                 "perf_total_count": cert["perf_total"],
@@ -4300,7 +4355,7 @@ def build_comparison_report(
 
         ablation_set = {c.name for c in cfgs if c.role == "ablation"} | {base_cfg.name}
         ablation_indices = [i for i, c in enumerate(cfgs) if c.name in ablation_set]
-        ab_lb, _, ab_common_cnt, ab_perf_cnt, _, _, _ = _compute_leaderboard_subset(ablation_indices)
+        ab_lb, _, ab_common_cnt, ab_perf_cnt, _, _, _, _ = _compute_leaderboard_subset(ablation_indices)
         lines.extend([
             "",
             f"## 🔬 同核扩展消融对照表（`role=ablation` 不参与正式核总排名 · 性能交集 **{ab_perf_cnt}/{len(bench_names)}** · 全体交集 **{ab_common_cnt}/{len(raw_order)}**）",
@@ -5335,12 +5390,14 @@ def main(argv: list[str] | None = None) -> int:
             dict.fromkeys(r.name for r in prev_results if r.status in (*FAIL_STATES, ST_SKIP_GATED))
         )
         prev_hid_summary = prev_data.get("hidden_perf_summary") if isinstance(prev_data.get("hidden_perf_summary"), dict) else {}
+        prev_hid_func = prev_hid_summary.get("hidden_func") if isinstance(prev_hid_summary.get("hidden_func"), dict) else {}
         prev_vis_hid = (prev_data.get("visibility_summary") or {}).get("hidden") if isinstance(prev_data.get("visibility_summary"), dict) else {}
         prev_has_omitted_hid_bad = (
             not any(r.visibility == VIS_HIDDEN for r in prev_results)
             and (
                 (prev_hid_summary.get("fail") or 0) > 0
                 or (prev_hid_summary.get("gated") or 0) > 0
+                or (prev_hid_func.get("fail") or 0) > 0
                 or (prev_vis_hid.get("fail") or 0) > 0
             )
         )
@@ -5374,11 +5431,20 @@ def main(argv: list[str] | None = None) -> int:
                 missing_names.append(tn)
         if prev_has_omitted_hid_bad:
             failed_tracks = set(prev_hid_summary.get("failed_tracks") or [])
+            hid_func_failed = (prev_hid_func.get("fail") or 0) > 0
+            hid_perf_failed = (prev_hid_summary.get("fail") or 0) > 0 or (prev_hid_summary.get("gated") or 0) > 0
             hid_candidates = [
                 (yp, doc)
                 for yp, doc in all_valid_tasks
                 if str(doc.get("visibility") or VIS_PUBLIC) == VIS_HIDDEN
-                and (not failed_tracks or (str(doc.get("perf_track") or "other") in failed_tracks))
+                and (
+                    (hid_func_failed and doc.get("suite") in FUNC_SUITES)
+                    or (
+                        (hid_perf_failed or not hid_func_failed)
+                        and doc.get("suite") in PERF_SUITES
+                        and (not failed_tracks or (str(doc.get("perf_track") or "other") in failed_tracks))
+                    )
+                )
             ]
             if not hid_candidates:
                 print(

@@ -1088,6 +1088,115 @@ class TestHiddenVisibilityAntiCheat(unittest.TestCase):
             self.assertEqual(omitted_merged["results"], [])
             self.assertEqual(omitted_merged["counts"]["PASS"], 1)
 
+    def test_hidden_func_split_gate_redaction_and_disqualification(self) -> None:
+        """L1.5 隐藏功能门禁须与隐藏性能汇总严格拆分，公开全绿但隐藏功能失败必判 DISQUALIFIED 且零泄密。"""
+        cfg_a = _make_ref_core_cfg("picorv32")
+        cfg_b = _make_ref_core_cfg("ibex_yq")
+
+        res_a = [
+            runner.TestResult(name="pub_add", suite="rv32ui", rel_dir="bench/riscv_tests/rv32ui_add", status=runner.ST_PASS, cycles=100, visibility="public"),
+            runner.TestResult(name="secret_func_fwd", suite="custom", rel_dir="<hidden>/secret_func_fwd", status=runner.ST_PASS, cycles=300, visibility="hidden"),
+            runner.TestResult(name="secret_func_isa", suite="custom", rel_dir="<hidden>/secret_func_isa", status=runner.ST_PASS, cycles=250, visibility="hidden"),
+            runner.TestResult(name="secret_perf_c", suite="bench", rel_dir="<hidden>/secret_perf_c", status=runner.ST_PASS, cycles=4000, visibility="hidden", perf_track="compute"),
+            runner.TestResult(name="secret_perf_k", suite="bench", rel_dir="<hidden>/secret_perf_k", status=runner.ST_PASS, cycles=4000, visibility="hidden", perf_track="control"),
+            runner.TestResult(name="secret_perf_m", suite="bench", rel_dir="<hidden>/secret_perf_m", status=runner.ST_PASS, cycles=4000, visibility="hidden", perf_track="memory"),
+        ]
+        # 核 B 公开 L1 与隐藏性能全绿，但隐藏功能测试失败 1 项 -> 必须 DISQUALIFIED 且零泄密
+        res_b = [
+            runner.TestResult(name="pub_add", suite="rv32ui", rel_dir="bench/riscv_tests/rv32ui_add", status=runner.ST_PASS, cycles=90, visibility="public"),
+            runner.TestResult(name="secret_func_fwd", suite="custom", rel_dir="<hidden>/secret_func_fwd", status=runner.ST_FAIL_WRONG, reason="SIG_MISMATCH word[3] exp=deadbeef", visibility="hidden"),
+            runner.TestResult(name="secret_func_isa", suite="custom", rel_dir="<hidden>/secret_func_isa", status=runner.ST_PASS, cycles=200, visibility="hidden"),
+            runner.TestResult(name="secret_perf_c", suite="bench", rel_dir="<hidden>/secret_perf_c", status=runner.ST_PASS, cycles=2000, visibility="hidden", perf_track="compute"),
+            runner.TestResult(name="secret_perf_k", suite="bench", rel_dir="<hidden>/secret_perf_k", status=runner.ST_PASS, cycles=2000, visibility="hidden", perf_track="control"),
+            runner.TestResult(name="secret_perf_m", suite="bench", rel_dir="<hidden>/secret_perf_m", status=runner.ST_PASS, cycles=2000, visibility="hidden", perf_track="memory"),
+        ]
+
+        # 1) hidden_perf_summary 严格拆分 hidden_func 与 hidden_perf，禁止把 hidden_func 计入性能总题数
+        hs_b = runner.compute_hidden_perf_summary(res_b)
+        self.assertTrue(hs_b["has_hidden"])
+        self.assertEqual(hs_b["total"], 3)
+        self.assertEqual(hs_b["pass"], 3)
+        self.assertEqual(hs_b["fail"], 0)
+        self.assertEqual(hs_b["hidden_perf"]["total"], 3)
+        self.assertEqual(hs_b["hidden_perf"]["pass"], 3)
+        self.assertTrue(hs_b["hidden_func"]["has_hidden_func"])
+        self.assertEqual(hs_b["hidden_func"]["total"], 2)
+        self.assertEqual(hs_b["hidden_func"]["pass"], 1)
+        self.assertEqual(hs_b["hidden_func"]["fail"], 1)
+        self.assertEqual(hs_b["hidden_func"]["compat_pass_rate_pct"], 50.0)
+
+        # 2) evaluate_certification 拆分公开/隐藏功能统计且对失败隐藏功能仅报 hidden_func (1)
+        cert_b = runner.evaluate_certification(res_b)
+        self.assertEqual(cert_b["status"], runner.CERT_DISQUALIFIED)
+        self.assertFalse(cert_b["eligible_for_rank"])
+        self.assertEqual(cert_b["public_func_total"], 1)
+        self.assertEqual(cert_b["public_func_pass"], 1)
+        self.assertEqual(cert_b["hidden_func_total"], 2)
+        self.assertEqual(cert_b["hidden_func_pass"], 1)
+        self.assertEqual(cert_b["hidden_func_fail"], 1)
+        self.assertEqual(cert_b["failed_func_tests"], ["hidden_func (1)"])
+
+        # 3) --gate-func 拦截隐藏功能失败时，stdout 与 SKIP_GATED 原因绝不泄露真实隐藏题名
+        fake_tasks = [
+            (Path("bench/custom/pub_add/test.yaml"), {"name": "pub_add", "suite": "rv32ui", "visibility": "public"}),
+            (Path("priv/secret_func_fwd/test.yaml"), {"name": "secret_func_fwd", "suite": "custom", "visibility": "hidden"}),
+            (Path("priv/secret_perf_c/test.yaml"), {"name": "secret_perf_c", "suite": "bench", "visibility": "hidden", "perf_track": "compute"}),
+        ]
+
+        def _fake_batch(_cfg, batch, *_a, **_kw):
+            out = []
+            for _yp, doc in batch:
+                st = runner.ST_FAIL_WRONG if doc["name"] == "secret_func_fwd" else runner.ST_PASS
+                out.append(runner.TestResult(
+                    name=doc["name"],
+                    suite=doc["suite"],
+                    rel_dir=f"<hidden>/{doc['name']}" if doc["visibility"] == "hidden" else "bench/pub_add",
+                    status=st,
+                    reason="SIG_MISMATCH" if st != runner.ST_PASS else "",
+                    cycles=100 if st == runner.ST_PASS else None,
+                    visibility=doc["visibility"],
+                    perf_track=doc.get("perf_track"),
+                ))
+            return out
+
+        buf = io.StringIO()
+        with mock.patch.object(runner, "_run_task_batch", side_effect=_fake_batch), redirect_stdout(buf):
+            g_res, _wall, g_info = runner.run_single_core(
+                cfg_b, fake_tasks, [], Path("/tmp/dummy_gate"), 1, 10.0, False, False, gate_func=True
+            )
+        gate_stdout = buf.getvalue()
+        self.assertNotIn("secret_func_fwd", gate_stdout)
+        self.assertIn("hidden_func (1)", gate_stdout)
+        self.assertTrue(g_info["blocked"])
+        gated_rows = [r for r in g_res if r.status == runner.ST_SKIP_GATED]
+        self.assertEqual(len(gated_rows), 1)
+        self.assertNotIn("secret_func_fwd", gated_rows[0].reason)
+        self.assertIn("hidden_func (1)", gated_rows[0].reason)
+
+        # 4) 对比报告、HTML 与 PR 成绩单正确呈现 hidden_func 门禁汇总且零泄密
+        md, cmp_doc = runner.build_comparison_report([cfg_a, cfg_b], [res_a, res_b])
+        lb_map = {e["core"]: e for e in cmp_doc["leaderboard"]}
+        self.assertEqual(lb_map["picorv32"]["certification"], runner.CERT_CERTIFIED)
+        self.assertEqual(lb_map["picorv32"]["hidden_func_pass_count"], 2)
+        self.assertEqual(lb_map["picorv32"]["hidden_func_total_count"], 2)
+        self.assertEqual(lb_map["ibex_yq"]["certification"], runner.CERT_DISQUALIFIED)
+        self.assertIsNone(lb_map["ibex_yq"]["rank"])
+        self.assertEqual(lb_map["ibex_yq"]["hidden_func_pass_count"], 1)
+        self.assertEqual(lb_map["ibex_yq"]["hidden_func_fail_count"], 1)
+        self.assertEqual(lb_map["ibex_yq"]["failed_func_tests"], ["hidden_func (1)"])
+
+        payload = report.build_report_payload("compare", cmp_doc, Path("build/cmp.json"), None)
+        html_cmp = report.render_html(payload)
+        sc_md = scorecard.render_scorecard(cmp_doc, "ibex_yq")
+        self.assertIn("hidden_func", sc_md)
+        self.assertIn("L1.5 隐藏功能门禁", sc_md)
+        self.assertIn("L1.5 隐藏功能防过拟合门禁", html_cmp)
+        for secret in ("secret_func_fwd", "secret_func_isa", "secret_perf_c", "deadbeef"):
+            self.assertNotIn(secret, md)
+            self.assertNotIn(secret, json.dumps(cmp_doc, ensure_ascii=False))
+            self.assertNotIn(secret, html_cmp)
+            self.assertNotIn(secret, sc_md)
+
 
 if __name__ == "__main__":
     unittest.main()
