@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import copy
+import io
 import json
 import shutil
 import subprocess
@@ -20,7 +21,9 @@ import sys
 import tarfile
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 from jsonschema import Draft202012Validator
 
@@ -1094,7 +1097,7 @@ class TestHiddenVisibilityAntiCheat(unittest.TestCase):
         cfg_b = _make_ref_core_cfg("ibex_yq")
 
         res_a = [
-            runner.TestResult(name="pub_add", suite="rv32ui", rel_dir="bench/riscv_tests/rv32ui_add", status=runner.ST_PASS, cycles=100, visibility="public"),
+            runner.TestResult(name="pub_add", suite="isa", rel_dir="bench/riscv_tests/rv32ui_add", status=runner.ST_PASS, cycles=100, visibility="public"),
             runner.TestResult(name="secret_func_fwd", suite="custom", rel_dir="<hidden>/secret_func_fwd", status=runner.ST_PASS, cycles=300, visibility="hidden"),
             runner.TestResult(name="secret_func_isa", suite="custom", rel_dir="<hidden>/secret_func_isa", status=runner.ST_PASS, cycles=250, visibility="hidden"),
             runner.TestResult(name="secret_perf_c", suite="bench", rel_dir="<hidden>/secret_perf_c", status=runner.ST_PASS, cycles=4000, visibility="hidden", perf_track="compute"),
@@ -1103,7 +1106,7 @@ class TestHiddenVisibilityAntiCheat(unittest.TestCase):
         ]
         # 核 B 公开 L1 与隐藏性能全绿，但隐藏功能测试失败 1 项 -> 必须 DISQUALIFIED 且零泄密
         res_b = [
-            runner.TestResult(name="pub_add", suite="rv32ui", rel_dir="bench/riscv_tests/rv32ui_add", status=runner.ST_PASS, cycles=90, visibility="public"),
+            runner.TestResult(name="pub_add", suite="isa", rel_dir="bench/riscv_tests/rv32ui_add", status=runner.ST_PASS, cycles=90, visibility="public"),
             runner.TestResult(name="secret_func_fwd", suite="custom", rel_dir="<hidden>/secret_func_fwd", status=runner.ST_FAIL_WRONG, reason="SIG_MISMATCH word[3] exp=deadbeef", visibility="hidden"),
             runner.TestResult(name="secret_func_isa", suite="custom", rel_dir="<hidden>/secret_func_isa", status=runner.ST_PASS, cycles=200, visibility="hidden"),
             runner.TestResult(name="secret_perf_c", suite="bench", rel_dir="<hidden>/secret_perf_c", status=runner.ST_PASS, cycles=2000, visibility="hidden", perf_track="compute"),
@@ -1138,7 +1141,7 @@ class TestHiddenVisibilityAntiCheat(unittest.TestCase):
 
         # 3) --gate-func 拦截隐藏功能失败时，stdout 与 SKIP_GATED 原因绝不泄露真实隐藏题名
         fake_tasks = [
-            (Path("bench/custom/pub_add/test.yaml"), {"name": "pub_add", "suite": "rv32ui", "visibility": "public"}),
+            (Path("bench/custom/pub_add/test.yaml"), {"name": "pub_add", "suite": "isa", "visibility": "public"}),
             (Path("priv/secret_func_fwd/test.yaml"), {"name": "secret_func_fwd", "suite": "custom", "visibility": "hidden"}),
             (Path("priv/secret_perf_c/test.yaml"), {"name": "secret_perf_c", "suite": "bench", "visibility": "hidden", "perf_track": "compute"}),
         ]
@@ -1187,7 +1190,7 @@ class TestHiddenVisibilityAntiCheat(unittest.TestCase):
 
         payload = report.build_report_payload("compare", cmp_doc, Path("build/cmp.json"), None)
         html_cmp = report.render_html(payload)
-        sc_md = scorecard.render_scorecard(cmp_doc, "ibex_yq")
+        sc_md = format_pr_scorecard.render_scorecard(cmp_doc, "ibex_yq")
         self.assertIn("hidden_func", sc_md)
         self.assertIn("L1.5 隐藏功能门禁", sc_md)
         self.assertIn("L1.5 隐藏功能防过拟合门禁", html_cmp)

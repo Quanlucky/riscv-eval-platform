@@ -127,6 +127,7 @@ IGNORED_STATIC_MNEMS: frozenset[str] = frozenset({"unimp", "c.unimp", "illegal"}
 
 TRACK_LABELS_ZH: dict[str, str] = {
     "public_l1": "公开 L1 功能合规集 (Public L1)",
+    "hidden_func": "L1.5 隐藏功能门禁集 (hidden_func)",
     "perf_compute": "计算密集赛道 (perf_compute)",
     "perf_control": "控制流密集赛道 (perf_control)",
     "perf_memory": "访存密集赛道 (perf_memory)",
@@ -1168,6 +1169,10 @@ def main(argv: list[str] | None = None) -> int:
         if pub_items:
             tracks_out.append(aggregate_profiles(pub_items, group_key="public_l1"))
         assigned_hidden_names: set[str] = set()
+        hid_func_items = [p for p in hid_items if p["suite"] in ("isa", "custom")]
+        if hid_func_items:
+            tracks_out.append(aggregate_profiles(hid_func_items, group_key="hidden_func"))
+            assigned_hidden_names.update(p["name"] for p in hid_func_items)
         for tr_key in ("perf_compute", "perf_control", "perf_memory", "perf_e2e_ref", "perf_composite"):
             grp = [p for p in raw_profiles if track_map.get(p["name"]) == tr_key]
             if grp:
