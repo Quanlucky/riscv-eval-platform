@@ -1192,6 +1192,7 @@ def build_report_payload(
             "scoring_version": data.get("scoring_version") or (data.get("fairness_contract") or {}).get("scoring_version"),
             "memory_delay_cycles": data.get("memory_delay_cycles") or (data.get("fairness_contract") or {}).get("memory_delay_cycles") or 0,
             "dual_env_cache_track": data.get("dual_env_cache_track"),
+            "e2e_consistency": data.get("e2e_consistency"),
             "track_rankings": data.get("track_rankings"),
             "suite_profile": data.get("suite_profile"),
             "certifications": data.get("certifications"),
@@ -6078,11 +6079,36 @@ body {
         </div>`;
       }
 
+      let e2eDiagHtml = "";
+      const e2eCons = DATA.e2e_consistency;
+      if (e2eCons && e2eCons.cores && Object.keys(e2eCons.cores).length) {
+        const chips = CORES.map(cn => {
+          const ec = e2eCons.cores[cn];
+          if (!ec) return "";
+          const sgn = ec.signed_delta_pct >= 0 ? "+" : "";
+          const badge = ec.notice ? ` <span style="color:#d97706;font-weight:700;">ℹ️ &gt;25%</span>` : "";
+          return `<span style="display:inline-flex;align-items:center;gap:4px;padding:2px 8px;border-radius:6px;background:var(--bg-muted);border:1px solid var(--border);font-size:11.5px;">
+            <span class="core-dot" style="background:${CORE_COLOR[cn]};"></span><b>${esc(cn)}</b>: Δ_e2e <b>${Number(ec.divergence_pct).toFixed(1)}%</b> (${sgn}${Number(ec.signed_delta_pct).toFixed(1)}%)${badge}
+          </span>`;
+        }).filter(Boolean).join("");
+        const rhoPart = (e2eCons.spearman_eligible && e2eCons.spearman_rho != null)
+          ? `<div style="margin-top:6px;font-size:11.5px;color:var(--text);">📈 <b>Spearman 秩相关 ρ = ${Number(e2eCons.spearman_rho).toFixed(4)}</b>（基于 ${Number(e2eCons.formal_sample_count)} 颗正式核，反映三赛道合成与端到端应用排名一致性）</div>`
+          : "";
+        const hintLines = (e2eCons.flagged_cores || []).map(cn => {
+          const ec = e2eCons.cores[cn];
+          return ec && ec.hint ? `<div style="margin-top:4px;font-size:11.5px;color:var(--text-soft);"><b>${esc(cn)}</b>：${esc(ec.hint)}</div>` : "";
+        }).filter(Boolean).join("");
+        e2eDiagHtml = `<div style="margin-top:12px;padding:8px 10px;border-radius:8px;background:var(--card-bg);border:1px solid var(--border);">
+          <div style="font-size:12px;font-weight:700;margin-bottom:6px;color:var(--text);">📐 端到端一致性微架构诊断（<code>Δ_e2e = |S_overall - S_e2e_ref| / S_e2e_ref</code>）</div>
+          <div style="display:flex;flex-wrap:wrap;gap:6px;">${chips}</div>${rhoPart}${hintLines}
+        </div>`;
+      }
+
       const radarHtml = renderTrackRadarSvg(lb);
       const tableHtml = `<div class="table-wrap"><table class="data-table"><thead><tr><th class="left">性能赛道</th>${headCols}</tr></thead><tbody>${bodyRows}</tbody></table></div>`;
       body.innerHTML = hiddenFuncHtml + (radarHtml
         ? `<div class="track-viz-grid"><div>${radarHtml}</div><div>${tableHtml}</div></div>`
-        : tableHtml) + dualMemHtml + dualEnvHtml;
+        : tableHtml) + e2eDiagHtml + dualMemHtml + dualEnvHtml;
       return;
     }
     const hs = DATA.hidden_perf_summary;

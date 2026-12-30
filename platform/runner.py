@@ -3195,6 +3195,118 @@ def _compute_dual_env_cache_track(
     }
 
 
+E2E_DIVERGENCE_THRESHOLD_PCT = 25.0
+SPEARMAN_MIN_FORMAL_CORES = 5
+
+
+def _average_ranks(values: list[float]) -> list[float]:
+    """计算降序平均秩（并列取平均秩），用于计算精确 Spearman 秩相关系数。"""
+    n = len(values)
+    indexed = sorted(enumerate(values), key=lambda kv: -kv[1])
+    ranks = [0.0] * n
+    i = 0
+    while i < n:
+        j = i + 1
+        while j < n and abs(indexed[j][1] - indexed[i][1]) <= 1e-12:
+            j += 1
+        avg_r = (i + 1 + j) / 2.0
+        for k in range(i, j):
+            ranks[indexed[k][0]] = avg_r
+        i = j
+    return ranks
+
+
+def _compute_spearman_rho(xs: list[float], ys: list[float]) -> float | None:
+    if len(xs) != len(ys) or len(xs) < 2:
+        return None
+    rx = _average_ranks(xs)
+    ry = _average_ranks(ys)
+    mx = sum(rx) / len(rx)
+    my = sum(ry) / len(ry)
+    num = sum((a - mx) * (b - my) for a, b in zip(rx, ry))
+    dx = math.sqrt(sum((a - mx) ** 2 for a in rx))
+    dy = math.sqrt(sum((b - my) ** 2 for b in ry))
+    if dx <= 0.0 or dy <= 0.0:
+        return None
+    return round(num / (dx * dy), 4)
+
+
+def _compute_e2e_consistency(entries: list[dict]) -> dict | None:
+    """计算三赛道合成总分与端到端参考组 (e2e_ref) 偏离率 Δ_e2e 及中性微架构诊断提示；
+    仅在正式认证核数 >= 5 时展示 Spearman 秩相关系数 ρ，避免小样本统计噪声。"""
+    per_core: dict[str, dict] = {}
+    flagged_cores: list[str] = []
+    formal_cores: list[str] = []
+    formal_xs: list[float] = []
+    formal_ys: list[float] = []
+
+    for e in entries:
+        cn = e["core"]
+        ov = e.get("overall_perf_score")
+        e2e = (e.get("perf_track_scores") or {}).get("e2e_ref")
+        e["e2e_ref_score"] = round(float(e2e), 1) if e2e is not None else None
+        e["e2e_divergence_pct"] = None
+        e["e2e_signed_delta_pct"] = None
+        e["e2e_divergence_notice"] = False
+        e["e2e_divergence_hint"] = None
+
+        if ov is None or e2e is None or float(ov) <= 0.0 or float(e2e) <= 0.0:
+            continue
+        ov_f = float(ov)
+        e2e_f = float(e2e)
+        signed_pct = round(100.0 * (ov_f - e2e_f) / e2e_f, 1)
+        div_pct = round(abs(100.0 * (ov_f - e2e_f) / e2e_f), 1)
+        notice = div_pct > E2E_DIVERGENCE_THRESHOLD_PCT
+        hint = (
+            f"ℹ️ 三赛道合成与端到端应用存在差异（Δ_e2e = {div_pct:.1f}% > {E2E_DIVERGENCE_THRESHOLD_PCT:.0f}%），"
+            "可结合双环境分榜与各赛道分排查微架构瓶颈"
+            if notice
+            else None
+        )
+        e["e2e_divergence_pct"] = div_pct
+        e["e2e_signed_delta_pct"] = signed_pct
+        e["e2e_divergence_notice"] = notice
+        e["e2e_divergence_hint"] = hint
+        per_core[cn] = {
+            "core": cn,
+            "overall_perf_score": round(ov_f, 1),
+            "e2e_ref_score": round(e2e_f, 1),
+            "divergence_pct": div_pct,
+            "signed_delta_pct": signed_pct,
+            "notice": notice,
+            "hint": hint,
+        }
+        if notice:
+            flagged_cores.append(cn)
+        if e.get("role", "standard") == "standard" and e.get("eligible_for_rank"):
+            formal_cores.append(cn)
+            formal_xs.append(ov_f)
+            formal_ys.append(e2e_f)
+
+    if not per_core:
+        return None
+    n_formal = len(formal_cores)
+    spearman_eligible = n_formal >= SPEARMAN_MIN_FORMAL_CORES
+    rho = _compute_spearman_rho(formal_xs, formal_ys) if spearman_eligible else None
+    if spearman_eligible and rho is not None:
+        note = f"正式核数 {n_formal} >= {SPEARMAN_MIN_FORMAL_CORES}，三赛道合成与 e2e_ref 秩相关 Spearman ρ = {rho:.4f}"
+    elif spearman_eligible:
+        note = f"正式核数 {n_formal} >= {SPEARMAN_MIN_FORMAL_CORES}，但排名分数呈常数无法计算 Spearman ρ"
+    else:
+        note = f"当前参与对比的正式核数为 {n_formal}（< {SPEARMAN_MIN_FORMAL_CORES}），暂不展示 Spearman 秩相关系数以避免小样本统计噪声"
+    return {
+        "enabled": True,
+        "threshold_pct": E2E_DIVERGENCE_THRESHOLD_PCT,
+        "min_formal_cores_for_spearman": SPEARMAN_MIN_FORMAL_CORES,
+        "formal_sample_count": n_formal,
+        "spearman_eligible": spearman_eligible,
+        "spearman_rho": rho,
+        "spearman_note": note,
+        "flagged_cores": flagged_cores,
+        "cores": per_core,
+    }
+
+
 def _compute_pareto_and_track_profiles(
     entries: list[dict],
     active_scoring_tracks: list[str],
@@ -4056,6 +4168,7 @@ def build_comparison_report(
             })
 
         track_rankings = _compute_pareto_and_track_profiles(entries, active_scoring_tracks, track_raw_scores_map)
+        _compute_e2e_consistency(entries)
 
         # 双轨排序：正式认证核（CERTIFIED/UNVERIFIED）按两级几何总分获正式名次，未过门禁核排下方不占正式名次
         entries.sort(
@@ -4096,6 +4209,7 @@ def build_comparison_report(
         open_mem_delay,
         open_dual_env_cache,
     ) = _compute_leaderboard_subset(list(range(len(cfgs))))
+    open_e2e_consistency = _compute_e2e_consistency(leaderboard)
     fairness_contract["memory_delay_cycles"] = open_mem_delay
 
     # 基础标准榜：严格按 RV32I / RV32IM / RV32IMC 三类 ISA 分榜归类，统一 -O2 + 外置 MMIO 计时 + L1 功能门禁
@@ -4449,6 +4563,26 @@ def build_comparison_report(
                 t_cells.append(f"{sc_s} / {rt_s} (`{td.get('pass', 0)}/{td.get('total', t_tot)}`)")
             lines.append(f"| {PERF_TRACK_LABELS_ZH[tk]} | {role_lbl} | {t_tot} | " + " | ".join(t_cells) + " |")
 
+        if open_e2e_consistency and open_e2e_consistency.get("cores"):
+            e2e_bits = []
+            for c in cfgs:
+                ec = open_e2e_consistency["cores"].get(c.name)
+                if not ec:
+                    continue
+                sgn = "+" if ec["signed_delta_pct"] >= 0 else ""
+                flag_s = " ℹ️ 偏离 > 25%" if ec["notice"] else ""
+                e2e_bits.append(f"`{c.name}` `Δ_e2e={ec['divergence_pct']:.1f}%` ({sgn}{ec['signed_delta_pct']:.1f}%){flag_s}")
+            lines.append("")
+            lines.append(f"- **端到端一致性微架构诊断 (`Δ_e2e = |S_overall - S_e2e_ref| / S_e2e_ref`)**：{' · '.join(e2e_bits)}")
+            if open_e2e_consistency.get("spearman_eligible") and open_e2e_consistency.get("spearman_rho") is not None:
+                lines.append(
+                    f"- **多核秩相关校验 (Spearman ρ)**：**`{open_e2e_consistency['spearman_rho']:.4f}`**"
+                    f"（基于 {open_e2e_consistency['formal_sample_count']} 颗正式核，反映三赛道合成与端到端应用排名一致性）"
+                )
+            for cn_f in open_e2e_consistency.get("flagged_cores") or []:
+                ec_f = open_e2e_consistency["cores"][cn_f]
+                lines.append(f"  - `{cn_f}`：{ec_f['hint']}")
+
         if open_mem_delay > 0:
             lines.extend([
                 "",
@@ -4637,6 +4771,7 @@ def build_comparison_report(
         "scoring_version": SCORING_VERSION,
         "memory_delay_cycles": open_mem_delay,
         "dual_env_cache_track": open_dual_env_cache,
+        "e2e_consistency": open_e2e_consistency,
         "hidden_suite_fingerprint": fp_info.get("hidden_suite_fingerprint"),
         "hidden_suite_version": fp_info.get("hidden_suite_version"),
         "min_libc_sha256": fp_info.get("min_libc_sha256"),

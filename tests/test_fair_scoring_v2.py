@@ -733,5 +733,87 @@ class TestDualEnvCacheTrackAndBusStalls(unittest.TestCase):
             self.assertEqual(cc_hist["dual_env_cache"]["delayed_rank"], 1)
 
 
+class TestE2eRefConsistencyDiagnostics(unittest.TestCase):
+    """验证 Δ_e2e 偏离率、>25% 中性微架构诊断提示与正式核 >=5 才输出 Spearman ρ 的边界逻辑。"""
+
+    def test_divergence_notice_neutral_and_spearman_sample_gate(self) -> None:
+        # 1) 3 颗正式核（< 5）：计算 Δ_e2e 与中性提示，但抑制 Spearman ρ 避免小样本噪声
+        cfgs3 = [_make_cfg("base"), _make_cfg("balanced"), _make_cfg("divergent")]
+        # base: overall=100, e2e=100 -> Δ=0%
+        # balanced: overall=200, e2e=180 -> Δ=11.1% (<= 25%, 无提示)
+        # divergent: overall=200, e2e=125 -> Δ=60.0% (> 25%, 触发中性微架构提示)
+        res3 = [
+            _build_track_results(compute_cycles=[1000], control_cycles=[1000], memory_cycles=[1000], e2e_cycles=[1000, 1000]),
+            _build_track_results(compute_cycles=[500], control_cycles=[500], memory_cycles=[500], e2e_cycles=[556, 556]),
+            _build_track_results(compute_cycles=[500], control_cycles=[500], memory_cycles=[500], e2e_cycles=[800, 800]),
+        ]
+        md3, cmp3 = runner.build_comparison_report(cfgs3, res3)
+        e2e3 = cmp3["e2e_consistency"]
+        self.assertIsNotNone(e2e3)
+        self.assertEqual(e2e3["formal_sample_count"], 3)
+        self.assertFalse(e2e3["spearman_eligible"])
+        self.assertIsNone(e2e3["spearman_rho"])
+        self.assertEqual(e2e3["flagged_cores"], ["divergent"])
+        self.assertAlmostEqual(e2e3["cores"]["base"]["divergence_pct"], 0.0, places=1)
+        self.assertFalse(e2e3["cores"]["balanced"]["notice"])
+        self.assertTrue(e2e3["cores"]["divergent"]["notice"])
+        self.assertAlmostEqual(e2e3["cores"]["divergent"]["divergence_pct"], 60.0, places=1)
+        hint = e2e3["cores"]["divergent"]["hint"]
+        self.assertIn("排查微架构瓶颈", hint)
+        self.assertNotIn("刷分", hint)
+        self.assertNotIn("作弊", hint)
+        self.assertNotIn("Spearman", md3)
+
+        sc3 = format_pr_scorecard.render_scorecard(cmp3, "divergent")
+        self.assertIn("Δ_e2e = 60.0%", sc3)
+        self.assertIn("排查微架构瓶颈", sc3)
+        self.assertNotIn("刷分", sc3)
+
+        # 2) 5 颗正式核（>= 5）：计算精确 Spearman ρ 并在 Markdown / HTML / Scorecard 中展示
+        cfgs5 = [_make_cfg(f"core_{i}") for i in range(5)]
+        # overall 单调递增 (100, 125, 166.7, 200, 250)，e2e 同步单调递增 -> Spearman ρ = 1.0
+        cyc_list = [1000, 800, 600, 500, 400]
+        res5 = [
+            _build_track_results(compute_cycles=[c], control_cycles=[c], memory_cycles=[c], e2e_cycles=[c, c])
+            for c in cyc_list
+        ]
+        md5, cmp5 = runner.build_comparison_report(cfgs5, res5)
+        e2e5 = cmp5["e2e_consistency"]
+        self.assertTrue(e2e5["spearman_eligible"])
+        self.assertEqual(e2e5["formal_sample_count"], 5)
+        self.assertAlmostEqual(e2e5["spearman_rho"], 1.0, places=4)
+        self.assertIn("Spearman ρ", md5)
+        self.assertIn("1.0000", md5)
+
+        sc5 = format_pr_scorecard.render_scorecard(cmp5, "core_4")
+        self.assertIn("Spearman", sc5)
+        with tempfile.TemporaryDirectory() as td:
+            cmp_p = Path(td) / "cmp5.json"
+            html_p = Path(td) / "rep5.html"
+            cmp_p.write_text(json.dumps(cmp5, ensure_ascii=False), encoding="utf-8")
+            report.generate_report_file(cmp_p, html_p, enable_history=False)
+            html5 = html_p.read_text(encoding="utf-8")
+            self.assertIn("端到端一致性微架构诊断", html5)
+            self.assertIn("Spearman", html5)
+            node_bin = shutil.which("node") or shutil.which("node.exe")
+            if node_bin:
+                js_blocks = [
+                    body
+                    for attrs, body in re.findall(r"<script([^>]*)>(.*?)</script>", html5, re.S | re.I)
+                    if not re.search(r'type=["\']application/json["\']', attrs, re.I)
+                ]
+                subprocess.run(
+                    [node_bin, "-e", "const fs=require('fs'),vm=require('vm');new vm.Script(fs.readFileSync(0,'utf8'));"],
+                    input="\n".join(js_blocks),
+                    text=True,
+                    check=True,
+                )
+
+        # 3) 反向单调验证 Spearman ρ = -1.0 以及并列秩稳定性
+        self.assertAlmostEqual(runner._compute_spearman_rho([1, 2, 3, 4, 5], [5, 4, 3, 2, 1]), -1.0, places=4)
+        rho_ties = runner._compute_spearman_rho([100, 100, 80, 60, 40], [100, 100, 80, 60, 40])
+        self.assertAlmostEqual(rho_ties, 1.0, places=4)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -280,11 +280,29 @@ def render_scorecard(
     e2e_score = (target_lb.get("perf_track_scores") or {}).get("e2e_ref")
     e2e_total = ((target_lb.get("perf_track_details") or {}).get("e2e_ref") or {}).get("total")
     e2e_cnt_s = f"{e2e_total} 项" if e2e_total else "多款"
+    e2e_div = target_lb.get("e2e_divergence_pct")
+    e2e_signed = target_lb.get("e2e_signed_delta_pct")
+    e2e_notice = bool(target_lb.get("e2e_divergence_notice"))
+    e2e_hint = target_lb.get("e2e_divergence_hint")
+    e2e_cons = cmp_doc.get("e2e_consistency") if isinstance(cmp_doc.get("e2e_consistency"), dict) else None
     e2e_row = []
     if e2e_score is not None:
+        div_tail = ""
+        if e2e_div is not None:
+            sgn = "+" if (e2e_signed or 0.0) >= 0 else ""
+            div_tail = f"；相对三赛道偏离 `Δ_e2e = {float(e2e_div):.1f}%` ({sgn}{float(e2e_signed or 0.0):.1f}%)"
+            if e2e_notice:
+                div_tail += " ℹ️"
+        if e2e_cons and e2e_cons.get("spearman_eligible") and e2e_cons.get("spearman_rho") is not None:
+            div_tail += f"；多核 Spearman `ρ = {float(e2e_cons['spearman_rho']):.4f}` (n={e2e_cons.get('formal_sample_count')})"
         e2e_row = [
-            f"| **端到端参考组 (`e2e_ref`)** | {_fmt_score_vs_100(e2e_score)} | 基线 `{baseline}` = **`100.0`**（不计权） | {e2e_cnt_s}端到端混合负载聚合参考，不参与主榜加权，用于交叉校验三赛道排名 |"
+            f"| **端到端参考组 (`e2e_ref`)** | {_fmt_score_vs_100(e2e_score)} | 基线 `{baseline}` = **`100.0`**（不计权） | {e2e_cnt_s}端到端混合负载聚合参考，不参与主榜加权{div_tail} |"
         ]
+    e2e_notice_block = (
+        ["", f"> {e2e_hint}"]
+        if (e2e_notice and isinstance(e2e_hint, str) and e2e_hint.strip())
+        else []
+    )
 
     hf_tot = int(target_lb.get("hidden_func_total_count") or 0)
     hf_pass = int(target_lb.get("hidden_func_pass_count") or 0)
@@ -312,6 +330,7 @@ def render_scorecard(
         f"- **合规认证与上榜状态**：{cert_badge}",
         *([profile_line] if profile_line else []),
         *stage_notice,
+        *e2e_notice_block,
         "",
         "### 一、总分与多目标画像总览",
         "",
