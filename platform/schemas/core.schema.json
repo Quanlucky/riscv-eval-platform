@@ -34,7 +34,10 @@
       "description": "微架构关键特征（用于横向对比报告与评测展示）",
       "properties": {
         "architecture": { "type": "string", "minLength": 1 },
-        "language": { "enum": ["SystemVerilog", "Verilog", "Chisel", "VHDL"] },
+        "language": {
+          "enum": ["SystemVerilog", "Verilog", "Chisel", "VHDL"],
+          "description": "上游源码原始语言元信息（平台受控构建 rtl_files.f 仅接受静态可综合 .v/.vh/.sv/.svh；Chisel/SpinalHDL/VHDL 核须离线导出静态 Verilog 后锁定提交）"
+        },
         "bus_protocol": {
           "enum": ["axi4", "axi4_lite", "wishbone", "obi", "native", "xbus"],
           "description": "可选：被测核原生或适配对外总线协议（平台后续统一标准对接协议为 axi4，兼容 axi4_lite 单拍子集）"
@@ -92,13 +95,16 @@
       "additionalProperties": false,
       "description": "处理器支持的指令集与特权级能力，runner.py 据此判定 SKIP_INCOMPATIBLE",
       "properties": {
-        "xlen": { "enum": [32, 64] },
+        "xlen": {
+          "enum": [32],
+          "description": "当前评测平台仅支持 32 位 RISC-V (RV32)"
+        },
         "default_march": {
           "type": "string",
-          "pattern": "^rv(32|64)[a-z0-9_]+$",
-          "description": "默认传给编译器的 -march 参数"
+          "pattern": "^rv32[a-z0-9_]+$",
+          "description": "默认传给编译器的 -march 参数（RV32）"
         },
-        "mabi": { "enum": ["ilp32", "ilp32e", "lp64"] },
+        "mabi": { "enum": ["ilp32", "ilp32e"] },
         "extensions": {
           "type": "array",
           "items": { "enum": ["I", "E", "M", "A", "F", "D", "C", "B", "Zicsr", "Zifencei", "Zicntr"] },

@@ -3,11 +3,11 @@
 #ifndef SIMPLE_SYSTEM_REGS_H__
 #define SIMPLE_SYSTEM_REGS_H__
 
-#define SIM_CTRL_BASE   0x00020000u
+#define SIM_CTRL_BASE   0xF0020000u
 #define SIM_CTRL_OUT    0x0u
 #define SIM_CTRL_CTRL   0x8u
 
-#define TIMER_BASE      0x00030000u
+#define TIMER_BASE      0xF0030000u
 #define TIMER_MTIME     0x0u
 #define TIMER_MTIMEH    0x4u
 #define TIMER_MTIMECMP  0x8u

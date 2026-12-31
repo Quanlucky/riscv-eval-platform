@@ -89,8 +89,8 @@
       "properties": {
         "ram_base": { "type": "integer", "default": 1048576, "description": "0x100000" },
         "entry": { "type": "integer", "default": 1048704, "description": "0x100080" },
-        "uart_out": { "type": "integer", "default": 131072, "description": "0x20000" },
-        "halt_addr": { "type": "integer", "default": 131080, "description": "0x20008 (SIM_CTRL_CTRL)" },
+        "uart_out": { "type": "integer", "default": 4026662912, "description": "0xF0020000" },
+        "halt_addr": { "type": "integer", "default": 4026662920, "description": "0xF0020008 (SIM_CTRL_CTRL)" },
         "halt_mechanism": { "enum": ["sim_ctrl", "tohost"], "default": "sim_ctrl" }
       }
     },

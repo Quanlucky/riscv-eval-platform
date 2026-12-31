@@ -1008,7 +1008,7 @@ class TestAntiCheatAndPRPolicy(unittest.TestCase):
         self.assertIsNotNone(err_scaled)
         self.assertIn("ANTI_CHEAT", err_scaled or "")
 
-        # 3) 顶层 RTL 包装劫持 0x00030000：主机底座观测到 0 次读取 -> 拦截
+        # 3) 顶层 RTL 包装劫持 0xF0030000：主机底座观测到 0 次读取 -> 拦截
         hijack_cnt = runner.parse_host_timer_telemetry(
             "Executed cycles: 2200\nHost timer reads: count=0 span=0\n"
         )
@@ -1600,14 +1600,38 @@ class TestAntiCheatAndPRPolicy(unittest.TestCase):
             self.assertNotEqual(res_ad.returncode, 0)
             self.assertIn("adapter 源码", res_ad.stderr)
 
-            # 5) 活跃的 // verilator public_module -> 仍须阻断
+            # 5a) 外部上游 RTL 含 /* verilator public */ 注释（如 SpinalHDL VexRiscv）-> 因平台锁定 sim_main 允许通过
             (ext_rtl / "pp_sub.sv").write_text(
-                "`timescale 1ns / 1ps\n// verilator public_module\nmodule pp_sub(input logic clk); wire _u = clk; endmodule\n",
+                "module pp_sub(input logic clk);\n  /* verilator public_module */\n  wire _u /* verilator public */ = clk;\nendmodule\n",
                 encoding="utf-8",
             )
-            res_pub = run_build("incdir:rtl:inc\ndefine:SYNTHESIS\nrtl:pp_sub.sv\nadapter:ext_pp_soc.sv\n")
-            self.assertNotEqual(res_pub.returncode, 0)
-            self.assertIn("安全红线", res_pub.stderr)
+            res_pub_ok = run_build("incdir:rtl:inc\ndefine:SYNTHESIS\nrtl:pp_sub.sv\nadapter:ext_pp_soc.sv\n")
+            self.assertEqual(
+                res_pub_ok.returncode,
+                0,
+                f"Expected upstream verilator public to pass, stderr:\n{res_pub_ok.stderr}",
+            )
+
+            # 5b) 外部上游 RTL 含 `verilator_config 或仓内 adapter 含 /* verilator public */ -> 仍须阻断
+            (ext_rtl / "pp_sub.sv").write_text(
+                "`verilator_config\npublic_flat_rw -module \"pp_sub\"\n`verilog\nmodule pp_sub(input logic clk); wire _u = clk; endmodule\n",
+                encoding="utf-8",
+            )
+            res_vcfg = run_build("incdir:rtl:inc\ndefine:SYNTHESIS\nrtl:pp_sub.sv\nadapter:ext_pp_soc.sv\n")
+            self.assertNotEqual(res_vcfg.returncode, 0)
+            self.assertIn("安全红线", res_vcfg.stderr)
+
+            (ext_rtl / "pp_sub.sv").write_text(
+                "module pp_sub(input logic clk); wire _u = clk; endmodule\n",
+                encoding="utf-8",
+            )
+            adapter_with_pub = ok_adapter_sv.replace(
+                "assign trap = 1'b0;",
+                "assign trap = 1'b0;\n  wire _pub_probe /* verilator public */ = clk;",
+            )
+            res_ad_pub = run_build("incdir:rtl:inc\ndefine:SYNTHESIS\nrtl:pp_sub.sv\nadapter:ext_pp_soc.sv\n", adapter_with_pub)
+            self.assertNotEqual(res_ad_pub.returncode, 0)
+            self.assertIn("adapter 源码", res_ad_pub.stderr)
 
             # 6a) 源码直接包含越界 `include -> 在预处理前即被阻断
             (ext_rtl / "pp_sub.sv").write_text(
@@ -2379,19 +2403,51 @@ class TestBuildDefinesFingerprintsAndKernelDensity(unittest.TestCase):
             self.assertFalse(runner.needs_wb_mmio_memsync(cfg, mem_chk))
             self.assertFalse(runner.needs_wb_mmio_memsync(cfg, sig_chk))
 
-        # 2) Write-Back D-Cache 或未明确写穿的 D-Cache 在 memory_compare/signature 自动启用，uart_regex 不启用
+        # 2) Write-Back / unified / 未明确写穿的 D-Cache 在 memory_compare/signature 自动启用，uart_regex 不启用
         for cinfo in (
             {"has_cache": True, "icache_kb": 16, "dcache_kb": 16, "policy": "wb"},
+            {"has_cache": True, "icache_kb": 0, "dcache_kb": 0, "policy": "unified"},
+            {"has_cache": True, "icache_kb": 0, "dcache_kb": 0, "policy": "other"},
             {"has_cache": True, "icache_kb": 4, "dcache_kb": 4, "policy": "other"},
         ):
             cfg = copy.deepcopy(base)
             cfg.cache_info = cinfo
-            self.assertTrue(runner.needs_wb_mmio_memsync(cfg, mem_chk))
-            self.assertTrue(runner.needs_wb_mmio_memsync(cfg, sig_chk))
+            self.assertTrue(runner.needs_wb_mmio_memsync(cfg, mem_chk), f"Expected memsync for {cinfo}")
+            self.assertTrue(runner.needs_wb_mmio_memsync(cfg, sig_chk), f"Expected memsync for {cinfo}")
             self.assertFalse(runner.needs_wb_mmio_memsync(cfg, uart_chk))
 
         # 3) 注入宏通过 Docker 沙箱白名单校验
         self.assertEqual(sandbox.validate_extra_cflags("-DBENCH_MMIO_MEMSYNC"), "-DBENCH_MMIO_MEMSYNC")
+
+    def test_pr_policy_rejects_zicsr_without_zicntr_nonzero_instret_source(self) -> None:
+        import check_pr_policy as pol  # noqa: PLC0415
+
+        base_doc = yaml.safe_load((REPO_ROOT / "cores" / "ibex_yq" / "core.yaml").read_text(encoding="utf-8"))
+        with tempfile.TemporaryDirectory(prefix="zicsr_no_zicntr_") as td:
+            fake_repo = Path(td)
+            (fake_repo / "flow").mkdir(parents=True)
+            (fake_repo / "flow" / "run_axi4_core.sh").write_text("#!/usr/bin/env bash\n", encoding="utf-8")
+            cdir = fake_repo / "cores" / "csr_only"
+            (cdir / "adapter").mkdir(parents=True)
+            doc = copy.deepcopy(base_doc)
+            doc["name"] = "csr_only"
+            doc["isa"]["extensions"] = ["I", "M", "Zicsr"]
+            doc["sim"]["rtl_filelist"] = "cores/csr_only/adapter/rtl_files.f"
+            doc["metrics_support"]["instret_source"] = "minstret"
+            (cdir / "core.yaml").write_text(yaml.safe_dump(doc), encoding="utf-8")
+            (cdir / "adapter" / "rtl_files.f").write_text("adapter:csr_only_soc.sv\n", encoding="utf-8")
+            (cdir / "adapter" / "csr_only_soc.sv").write_text("module csr_only_soc; endmodule\n", encoding="utf-8")
+
+            errs_bad = pol.check_core_directory(fake_repo, "csr_only", is_new_pr_core=True)
+            self.assertTrue(
+                any("instret_source" in e and "none" in e for e in errs_bad),
+                f"Expected instret_source guard error, got: {errs_bad}",
+            )
+
+            doc["metrics_support"]["instret_source"] = "none"
+            (cdir / "core.yaml").write_text(yaml.safe_dump(doc), encoding="utf-8")
+            errs_ok = pol.check_core_directory(fake_repo, "csr_only", is_new_pr_core=True)
+            self.assertEqual(errs_ok, [])
 
     def test_isa_cycle_scale_non_m_timeout_only_preserves_anticheat_thresholds(self) -> None:
         base = runner.load_core_config("picorv32")

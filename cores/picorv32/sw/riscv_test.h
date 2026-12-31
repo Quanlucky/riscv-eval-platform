@@ -3,16 +3,16 @@
  * 与 bench/riscv_tests/env/riscv_test.h 输出协议 100% 一致：
  *   BENCH_BEGIN <name>
  *   TOHOST=<8-hex>
- *   CYCLES=<8-hex>       （统一采用平台外置 MMIO TIMER_MTIME @ 0x00030000）
+ *   CYCLES=<8-hex>       （统一采用平台外置 MMIO TIMER_MTIME @ 0xF0030000）
  *   INSTRET=<8-hex>      （可选：-DBENCH_NO_CSR 时省略，实现零 CSR 依赖）
  *   RESULT: PASS | FAIL <8-hex>
  */
 #ifndef _ENV_PICORV32_RISCV_TEST_H
 #define _ENV_PICORV32_RISCV_TEST_H
 
-#define SIM_CTRL_OUT_ADDR   0x00020000
-#define SIM_CTRL_HALT_ADDR  0x00020008
-#define TIMER_MTIME_ADDR    0x00030000
+#define SIM_CTRL_OUT_ADDR   0xF0020000
+#define SIM_CTRL_HALT_ADDR  0xF0020008
+#define TIMER_MTIME_ADDR    0xF0030000
 
 #ifndef TEST_NAME
 #define TEST_NAME riscv_test

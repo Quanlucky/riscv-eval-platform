@@ -21,7 +21,7 @@ _stack_start = ORIGIN(stack) + LENGTH(stack);
 _entry_point = _vectors_start + 0x80;
 ENTRY(_entry_point)
 
-tohost   = 0x20008;
+tohost   = 0xF0020008;
 fromhost = _stack_start + 0x10;
 
 SECTIONS

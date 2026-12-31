@@ -42,9 +42,9 @@ memory_map:
   ram_base: 0x00100000
   ram_size: 0x00100000
   entry: 0x00100080
-  uart_out: 0x00020000
-  halt_addr: 0x00020008
-  timer_base: 0x00030000
+  uart_out: 0xF0020000
+  halt_addr: 0xF0020008
+  timer_base: 0xF0030000
 sim:
   backend: verilator
   run_script: flow/run_picorv32.sh

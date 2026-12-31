@@ -7,8 +7,8 @@
 //   2. 完整支持 32 位地址 / 32 位数据 / 4 位 ID、1~256 拍突发（ARLEN/AWLEN）、1/2/4 字节位宽（ARSIZE/AWSIZE）及
 //      FIXED (2'b00) / INCR (2'b01) / WRAP (2'b10) 三种突发地址递进模式（含 Cache 关键字优先回填 WRAP 边界回绕）；
 //   3. 读写通道完全独立并发；写通道完全解耦 AW 与 W（同时支持 AW 先于 W、AW+W 同拍、W 先于 AW 三种合法到达顺序）；
-//   4. 复用 sim_soc_base.hpp 统一 1 MB SRAM（0x0010_0000）+ MMIO（UART 0x0002_0000 / HALT 0x0002_0008 /
-//      MTIME 0x0003_0000）、--load-data / --dump-mem 与 --mem-latency / --mem-stall-seed / --mem-stall-max 访存等待与反压；
+//   4. 复用 sim_soc_base.hpp 统一 1 MB SRAM（0x0010_0000）+ 高位非缓存 MMIO（UART 0xF002_0000 / HALT 0xF002_0008 /
+//      MTIME 0xF003_0000）、--load-data / --dump-mem 与 --mem-latency / --mem-stall-seed / --mem-stall-max 访存等待与反压；
 //   5. 内置 AXI4 协议合规检查（保留 burst 编码、非法 WRAP 长度、WLAST 与 AWLEN 不匹配、VALID 保持违反、越界访存 DECERR）；
 //   6. 提供通用模板驱动 run_axi4_single_port_sim<DutT>() 与 run_axi4_dual_port_sim<DutT>()，
 //      符合标准端口命名的新开源核与课程核可免写 C++ 直接接入 Verilator 仿真。
@@ -307,7 +307,7 @@ class Axi4SlavePort {
     } else {
       out_.rresp = kAxiRespDecerr;
       if (allow_oob_read_decerr_) {
-        // 允许指令口在投机分支/I-Cache 预取越界时按标准 AXI4 返回 DECERR 由 CPU 自行冲刷，避免误杀合法投机执行
+        // 允许投机取指/预取/乱序投机 Load 越界读按标准 AXI4 返回 DECERR 由 CPU 自行冲刷，避免误杀合法投机执行
         ++oob_read_decerr_beats_;
       } else {
         std::ostringstream oss;
@@ -727,7 +727,8 @@ inline int run_axi4_single_port_sim(
     std::cerr << "[WARN] Single-port AXI4 core does not separate ibus/dbus; using max(ibus_latency="
               << cfg.ibus_latency << ", dbus_latency=" << cfg.dbus_latency << ")=" << single_lat << "\n";
   }
-  Axi4SlavePort axi(bus, cfg, "m_axi", false, 0xA1400001u, true, false, single_lat);
+  // 单口总线同时承载取指与访存：允许越界读返回标准 AXI4 DECERR（兼容投机取指/I-Cache 预取），越界写与协议违例仍严格中止
+  Axi4SlavePort axi(bus, cfg, "m_axi", false, 0xA1400001u, true, true, single_lat);
 
   if (cfg.has_wait_model()) {
     std::cout << "Memory wait model: fixed_extra_cycles=" << single_lat
@@ -873,6 +874,9 @@ inline int run_axi4_single_port_sim(
   if (cfg.has_wait_model()) {
     std::cout << "Bus stall cycles: total=" << axi.stall_cycles() << "\n";
   }
+  if (axi.oob_read_decerr_beats() > 0) {
+    std::cout << "OOB read DECERR beats: total=" << axi.oob_read_decerr_beats() << "\n";
+  }
   return exit_code;
 }
 
@@ -895,11 +899,11 @@ inline int run_axi4_dual_port_sim(
   if (!bus.init(cfg)) {
     return 1;
   }
-  // 指令口允许投机预取越界时返回标准 AXI4 DECERR 而不强杀仿真；数据口与所有协议违例仍严格中止
+  // 允许指令口/数据口投机越界读按标准 AXI4 返回 DECERR+RDATA=0 由 CPU 冲刷；越界写与全部协议违例仍严格中止
   const int32_t eff_ibus_lat = static_cast<int32_t>(cfg.effective_ibus_latency());
   const int32_t eff_dbus_lat = static_cast<int32_t>(cfg.effective_dbus_latency());
-  Axi4SlavePort ibus_axi(bus, cfg, "i_axi", true,  0xA1401111u, true, true,  eff_ibus_lat);
-  Axi4SlavePort dbus_axi(bus, cfg, "d_axi", false, 0xA1402222u, true, false, eff_dbus_lat);
+  Axi4SlavePort ibus_axi(bus, cfg, "i_axi", true,  0xA1401111u, true, true, eff_ibus_lat);
+  Axi4SlavePort dbus_axi(bus, cfg, "d_axi", false, 0xA1402222u, true, true, eff_dbus_lat);
 
   if (cfg.has_wait_model()) {
     std::cout << "Memory wait model: fixed_extra_cycles=" << cfg.mem_latency
@@ -1049,6 +1053,11 @@ inline int run_axi4_dual_port_sim(
     std::cout << "Bus stall cycles: ibus=" << ibus_axi.stall_cycles()
               << " dbus=" << dbus_axi.stall_cycles()
               << " total=" << (ibus_axi.stall_cycles() + dbus_axi.stall_cycles()) << "\n";
+  }
+  if (ibus_axi.oob_read_decerr_beats() > 0 || dbus_axi.oob_read_decerr_beats() > 0) {
+    std::cout << "OOB read DECERR beats: ibus=" << ibus_axi.oob_read_decerr_beats()
+              << " dbus=" << dbus_axi.oob_read_decerr_beats()
+              << " total=" << (ibus_axi.oob_read_decerr_beats() + dbus_axi.oob_read_decerr_beats()) << "\n";
   }
   return exit_code;
 }

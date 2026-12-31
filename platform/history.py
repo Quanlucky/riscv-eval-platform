@@ -1072,7 +1072,7 @@ def _normalize_compare_snapshot(
 
     fairness = {
         "freq_mhz": _to_float_or_none(fc.get("freq_mhz"), exclusive_min=0.0) or 100,
-        "timing_source": str(fc.get("timing_source") or "mmio_timer (TIMER_MTIME @ 0x00030000)"),
+        "timing_source": str(fc.get("timing_source") or "mmio_timer (TIMER_MTIME @ 0xF0030000)"),
         "compiler_policy": str(fc.get("compiler_policy") or "uniform_O2"),
         "memory_map_consistent": fc.get("memory_map_consistent") if isinstance(fc.get("memory_map_consistent"), bool) else None,
         "total_programs": _to_int_or_none(fc.get("total_programs")) if fc.get("total_programs") is not None else len(row_names),
@@ -1312,7 +1312,7 @@ def _normalize_single_snapshot(
     s_libc_sha = str(raw_s_libc_sha).strip().lower() if isinstance(raw_s_libc_sha, str) and SHA256_RE.fullmatch(raw_s_libc_sha.strip().lower()) else None
     fairness = {
         "freq_mhz": 100,
-        "timing_source": "mmio_timer (TIMER_MTIME @ 0x00030000)",
+        "timing_source": "mmio_timer (TIMER_MTIME @ 0xF0030000)",
         "compiler_policy": "uniform_O2",
         "memory_map_consistent": True,
         "total_programs": total_cnt,

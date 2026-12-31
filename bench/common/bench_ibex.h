@@ -121,7 +121,7 @@ static inline uint32_t rd_minstret(void) {
 
 // 1) 非缓存 / Write-Through 核由 cores/common/sim_soc_base.hpp 直接 --dump-mem，此宏默认展开为空；
 // 2) Write-Back 写回 D-Cache 核若未将 0x0018_0000 设为非缓存，runner.py 会在 memory_compare/signature 测试自动注入
-//    -DBENCH_MMIO_MEMSYNC，于停表后将 CPU 自身相干 D-Cache 中的结果字经非缓存 MMIO (0x0002_0010/0x0002_0014) 镜像至宿主机 SRAM；
+//    -DBENCH_MMIO_MEMSYNC，于停表后将 CPU 自身相干 D-Cache 中的结果字经非缓存 MMIO (0xF002_0010/0xF002_0014) 镜像至宿主机 SRAM；
 // 3) 无 --dump-mem 能力的旧仿真器可注入 -DBENCH_UART_MEMDUMP 经串口回传内存区。
 #ifdef BENCH_UART_MEMDUMP
 static inline void bench_uart_dump_region(uint32_t addr, uint32_t len_bytes) {

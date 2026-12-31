@@ -227,6 +227,20 @@ static int probe_ext_zifencei(void) {
 
 static int probe_ext_zicntr(void) {
   pcount_enable(1);
+  // 异常安全尝试清零 mcountinhibit (0x320)，兼容复位默认暂停计数的合规核（如 CV32E40P）；
+  // 未实现 mcountinhibit 的核会触发非法指令陷阱并经 g_resume_pc 安全跳过。
+  asm volatile(
+      ".option push\n.option norvc\n"
+      "la   t0, 1f\n"
+      "la   t1, g_resume_pc\n"
+      "sw   t0, 0(t1)\n"
+      "csrwi 0x320, 0\n"
+      "1:\n"
+      ".option pop\n"
+      :
+      :
+      : "t0", "t1", "memory");
+
   uint32_t before = g_trap_cnt;
   uint32_t c1 = 0, c2 = 0, i1 = 0, i2 = 0;
   // 优先探测标准用户态只读影子计数器 cycle(0xC00) / instret(0xC02)，若陷入则回退 mcycle(0xB00) / minstret(0xB02)
@@ -497,7 +511,22 @@ int main(void) {
       "csrr %3, 0xC02\n"
       ".option pop\n"
       : "=&r"(c1), "=&r"(c2), "=&r"(i1), "=&r"(i2) :: "memory");
-  print_probe_ext("Zicntr", (c2 != c1) && (i2 != i1), "cycle+instret");
+  int zicntr_ok = (c2 != c1) && (i2 != i1);
+  if (!zicntr_ok) {
+    // 若用户态影子计数器未递增（如仅实现 M 态计数或复位被抑制），再尝试 M 态 mcycle/minstret
+    c1 = c2 = i1 = i2 = 0;
+    asm volatile(
+        ".option push\n.option norvc\n"
+        "csrr %0, 0xB00\n"
+        "csrr %2, 0xB02\n"
+        "nop; nop; nop; nop; nop; nop; nop; nop\n"
+        "csrr %1, 0xB00\n"
+        "csrr %3, 0xB02\n"
+        ".option pop\n"
+        : "=&r"(c1), "=&r"(c2), "=&r"(i1), "=&r"(i2) :: "memory");
+    zicntr_ok = (c2 != c1) && (i2 != i1);
+  }
+  print_probe_ext("Zicntr", zicntr_ok, "cycle+instret");
 
 #elif defined(PROBE_TARGET_A)
   register uint32_t a0 asm("a0") = 0;
@@ -521,13 +550,18 @@ int main(void) {
 
 #elif defined(PROBE_TARGET_F)
   register uint32_t a0 asm("a0") = 0x3F800000u;
+  // 置位 mstatus.FS (bit 13)，避免含 F 扩展且回退 ISOLATED 模式的核因 FS=Off 触发非法指令误报
   asm volatile(
       ".option push\n.option norvc\n"
+      "li   t0, 0x2000\n"
+      "csrs mstatus, t0\n"
       ".word 0xf0050053\n"
       "li   a0, 0\n"
       ".word 0xe0000553\n"
       ".option pop\n"
-      : "+r"(a0));
+      : "+r"(a0)
+      :
+      : "t0");
   print_probe_ext("F", a0 == 0x3F800000u, "fmv.w.x");
 
 #elif defined(PROBE_TARGET_PRIV_M)

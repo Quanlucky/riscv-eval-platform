@@ -88,9 +88,9 @@ STANDARD_MEMORY_MAP = {
     "ram_base": 0x00100000,
     "ram_size": 0x00100000,
     "entry": 0x00100080,
-    "uart_out": 0x00020000,
-    "halt_addr": 0x00020008,
-    "timer_base": 0x00030000,
+    "uart_out": 0xF0020000,
+    "halt_addr": 0xF0020008,
+    "timer_base": 0xF0030000,
 }
 
 # 参赛核 PR 禁止在 adapter/ 下提交任何宿主机可执行代码（强制由平台 build_axi4_sim.sh 与 run_axi4_core.sh 接管）
@@ -329,6 +329,14 @@ def check_core_directory(
     if cycles_src != "mmio_timer":
         errors.append(
             f"cores/{core_name}/core.yaml: metrics_support.cycles_source 必须为 'mmio_timer'（当前为 '{cycles_src}'）"
+        )
+
+    isa_exts = set((doc.get("isa") or {}).get("extensions") or [])
+    instret_src = str((doc.get("metrics_support") or {}).get("instret_source", "none") or "none").strip()
+    if "Zicsr" in isa_exts and "Zicntr" not in isa_exts and instret_src != "none":
+        errors.append(
+            f"cores/{core_name}/core.yaml: 声明了 Zicsr 但未声明 Zicntr 时，"
+            f"metrics_support.instret_source 必须为 'none'（当前为 '{instret_src}'，否则公开测试读取 minstret/rdinstret 会触发非法指令异常）"
         )
 
     # 1.2 memory_map 6 项平台统一地址契约强校验
