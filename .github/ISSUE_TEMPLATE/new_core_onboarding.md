@@ -18,10 +18,10 @@ labels: ["cores"]
 - **片上 Cache 结构 (`microarch.cache`)**：（如 `无 Cache` 或 `4KB I$ + 4KB WT D$`）
 
 ## 2. 总线接口与适配说明
-- **RTL 语言与顶层模块名**：（Verilog / SystemVerilog / VHDL / Chisel）
+- **RTL 语言与顶层模块名**：（Verilog / SystemVerilog；Chisel / SpinalHDL / VHDL 核须离线导出静态 Verilog/SV 后锁定提交）
 - **对接平台总线拓扑**：（单口 `m_axi_*` / 哈佛双口 `i_axi_* + d_axi_*`，协议 `axi4` 或 `axi4_lite`）
 - **复位入口配置方式**：（如何将首条取指 PC 配至 `0x0010_0080`）
-- **仿真后端**：`Verilator`（或 `GHDL -> Verilator`）
+- **仿真后端**：`Verilator`（平台受控 `cores/common/build_axi4_sim.sh` + `flow/run_axi4_core.sh`）
 - **退休指令计数来源 (`instret_source`)**：`minstret` / `rdinstr` / `none`（周期计时全平台固定为外置 `mmio_timer`）
 
 ## 3. 提交前准入自查清单

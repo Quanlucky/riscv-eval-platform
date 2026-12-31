@@ -5,18 +5,28 @@
 面向开源与自研 RISC-V 处理器的**标准化、可复现、防作弊程序级自动化功能合规验收与横向性能打榜基础设施**。
 
 > [!IMPORTANT]
-> ### 参赛核接入速查（提交 PR 前必读）
+> ### 参赛核准入标准与提交速查（提交 PR 前必读）
 >
-> **1. 提交流程（严禁直接推送 `main`）**
+> **1. 核心准入标准一览（详见 [`docs/core-onboarding.md`](docs/core-onboarding.md)）**
+>
+> | 维度 | 平台统一标准 |
+> | :--- | :--- |
+> | **ISA 与位宽** | 仅支持 **32 位 RISC-V（`RV32` / `ilp32` / `ilp32e`）**，暂不开放 `RV64`；最低须完整实现标准 `RV32I`（含 `fence`）。硬件 `isa_probe` 实测验真，按实测结果归入 **`RV32I`（18 项）** / **`RV32IM`（27 项）** / **`RV32IMC`（28 项）** 三类标准分榜（有 `Zicsr` 无 `Zicntr` 须显式声明 `instret_source: none`） |
+> | **源码交付形态** | 上游仓库锁定 **40 位完整 Git Commit SHA**；受控构建仅接受静态可综合 `.v`/`.vh`/`.sv`/`.svh` 与声明式 `adapter/rtl_files.f`（Chisel / SpinalHDL / VHDL / FuseSoC 核须离线导出静态 Verilog/SV 锁定提交；生效 RTL 禁止 `$c()`、`DPI-C`、`$system()`、`$fopen()`、`$readmem[bh]` 等宿主机原语） |
+> | **总线拓扑与协议** | 统一 **32-bit Full AXI4（兼容 AXI4-Lite）**，允许按核原生架构二选一接入**单口 `m_axi_*`** 或 **哈佛双口 `i_axi_* + d_axi_*`**（支持 `FIXED`/`INCR`/`WRAP` 突发、读写并发与 AW/W 解耦，Outstanding = 1；原生 OBI/Wishbone/AHB/TileLink 核在 `adapter/` 完成桥接并严守 `A3.2.1`/`A3.4.1`，须通过 `--mem-stall-seed 42` 随机反压门禁） |
+> | **Cache 兼容性** | **带 Cache 与不带 Cache 核均可提交**（涵盖无 Cache、I-Cache、Write-Through 与 Write-Back / Unified D-Cache）；要求带 Cache 核**复位释放后默认使能**；MMIO 位于高位非缓存区（`0xF002_0000` / `0xF003_0000`）；Write-Back / Unified 核如实填写 `microarch.cache.policy: wb`（或 `unified`）即可自动经非缓存 MMIO 镜像结果区 |
+> | **地址与计时契约** | 1 MB SRAM `0x0010_0000`~`0x001F_FFFF`，复位入口固定 **`0x0010_0080`**；虚拟串口 `0xF002_0000`、停机 `0xF002_0008`、唯一权威 64-bit 硬件计时器 `0xF003_0000`（标准榜统一 `-O2` 编译 + 主机底座交叉防篡改校验；性能极限榜独立支持多编译优化探索） |
+>
+> **2. 提交流程（严禁直接推送 `main`）**
 > - Fork 本仓库并基于最新 `main` 创建特性分支（命名如 `feat/cores-<核名>`）→ 按规范添加参评核适配文件 → 发起 **Pull Request (PR)**；
-> - 提交 PR 后，GitHub Actions 自动执行 **敏感文件与 PR 路径边界校验、硬件 ISA 真伪探针、公开 28 项 L1 功能合规门禁、随机总线反压准入测试、40 位上游 Commit 溯源快照验真**，并在受控隔离环境中完成私有隐藏性能集打榜，自动向 PR 输出双维成绩单与离线可视化报告；
-> - **三类 ISA 标准分榜**：根据硬件实测支持的指令集自动归入 **`RV32I` 榜（18 项 L1 功能）** / **`RV32IM` 榜（27 项 L1 功能）** / **`RV32IMC` 榜（28 项 L1 功能，含 `rv32uc_rvc` 压缩指令专项）**，标准榜统一采用 **`-O2` 编译**与**统一外置高位非缓存 MMIO 计时（`0xF003_0000`，主机 C++ 底座交叉防篡改校验）**；**性能极限榜**独立支持多编译优化探索。
+> - 提交 PR 后，GitHub Actions 自动执行 **敏感文件与 PR 路径边界校验、硬件 ISA 真伪探针、公开 28 项 L1 功能合规门禁、随机总线反压准入测试、40 位上游 Commit 溯源快照验真**，并在受控隔离环境中完成私有隐藏性能集打榜，自动向 PR 输出双维成绩单与离线可视化报告。
 >
-> **2. 接入新处理器核提交清单**（统一通过平台受控的 **AXI4 零脚本声明式入口** [`cores/common/build_axi4_sim.sh`](cores/common/build_axi4_sim.sh) + [`flow/run_axi4_core.sh`](flow/run_axi4_core.sh) + [`cores/common/axi4_template/`](cores/common/axi4_template/README.md) 接入；内置基线范例 [`cores/picorv32/`](cores/picorv32/)）
-> - `cores/<核名>/core.yaml`：声明上游公开仓库 HTTPS 地址（`source.upstream`）、40 位完整 Commit SHA（`source.commit`）、总线协议（`axi4` / `axi4_lite`）、`sim.run_script: flow/run_axi4_core.sh`、真实支持的 RV32 ISA 扩展与特权模式及片上缓存结构；
-> - `cores/<核名>/adapter/`：仅提交对齐单口 `m_axi_*` 或哈佛双口 `i_axi_* + d_axi_*` 的纯 RTL 顶层包装（`<核名>_soc.sv`）与声明式文件清单 `rtl_files.f`（禁止提交自定义 `sw/` 或 `.sh`/`.cpp` 宿主机可执行代码，裸机运行时由平台 [`cores/common/sw/`](cores/common/sw/) 统一锁定提供）。
+> **3. 接入新处理器核提交清单**（统一通过平台受保护的 **AXI4 零脚本声明式入口** [`cores/common/build_axi4_sim.sh`](cores/common/build_axi4_sim.sh) + [`flow/run_axi4_core.sh`](flow/run_axi4_core.sh) + [`cores/common/axi4_template/`](cores/common/axi4_template/README.md) 接入；内置基线范例 [`cores/picorv32/`](cores/picorv32/)）
+> - `cores/<核名>/core.yaml`：声明上游公开仓库 HTTPS 地址（`source.upstream`）、40 位完整 Commit SHA（`source.commit`）、总线协议（`axi4` / `axi4_lite`）、`sim.bus_topology`（`single` / `dual`）、`sim.run_script: flow/run_axi4_core.sh`、真实支持的 RV32 ISA 扩展与特权模式及片上缓存结构（`microarch.cache`）；
+> - `cores/<核名>/adapter/`：仅提交对齐单口 `m_axi_*` 或哈佛双口 `i_axi_* + d_axi_*` 的纯 RTL 顶层包装（`<核名>_soc.sv`）与声明式文件清单 `rtl_files.f`（禁止提交自定义 `sw/` 或 `.sh`/`.cpp` 宿主机可执行代码，裸机运行时由平台 [`cores/common/sw/`](cores/common/sw/) 统一锁定提供）；
+> - `THIRD_PARTY_NOTICES.md`：追加上游仓库地址、40 位 Commit SHA 与开源许可证登记。
 >
-> **3. 三条安全与公平红线（触发即被 CI 自动拦截）**
+> **4. 三条安全与公平红线（触发即被 CI 自动拦截）**
 > - ❌ **禁止**将第三方或自研核整份 RTL 源码直接拷入本仓库（统一通过 `core.yaml` 锁定外部仓库 40 位 Commit 按需拉取）；
 > - ❌ **禁止**触碰平台公共评测代码（`platform/`、`cores/common/`、`bench/`、`scripts/`、`history/`、`.github/`）或提交任何编译/波形产物（`build/`、`*.elf`、`*.vcd`）；
 > - ❌ **严禁**提交任何晶圆厂涉密工艺库或商业 EDA 文件（`.lib` / `.db` / `.gds` / `.lef` / `.spef` / `.sdf`）。
@@ -73,7 +83,7 @@ platform/ (硬件 ISA 探针 · 6 态并行调度 · 主机计时防篡改核验
 | **RISC-V GCC 工具链** | `riscv64-unknown-elf-gcc` 13.x / 14.x（含 `objdump`/`objcopy`/`size`） | 裸机交叉编译（RV32I/IM/IMC）与反汇编导出 |
 | **Verilator** | 5.x | 高速 C++ RTL 仿真器构建（需配套支持 C++17 的 `g++`） |
 | **Docker**（推荐） | 24.0+ | 运行 `--sandbox docker` 断网限额容器评测 |
-| **GHDL / GTKWave**（可选） | GHDL 4.x/5.x · GTKWave 3.3+ | VHDL 核综合转换与 `.vcd` 波形调试查看 |
+| **GTKWave**（可选） | GTKWave 3.3+ | 查看失败用例导出的 `.vcd` 波形进行调试 |
 
 ---
 
