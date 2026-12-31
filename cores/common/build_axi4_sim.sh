@@ -8,7 +8,7 @@
 #   从根源消除宿主机构建/仿真阶段伪造日志、篡改计时器或绕过编译规范的攻击面。
 #
 # rtl_files.f 纯声明式语法（每行一条，支持 # 注释与空行）：
-#   rtl:<相对上游RTL目录路径>             引入上游 RTL 源文件 (.v/.vh/.sv/.svh/.vhd/.vhdl)
+#   rtl:<相对上游RTL目录路径>             引入上游 RTL 源文件 (.v/.vh/.sv/.svh)
 #   adapter:<相对cores/<core>/adapter路径> 引入适配器顶层包装 (.v/.vh/.sv/.svh)
 #   incdir:rtl:<相对上游RTL目录路径>       追加上游 RTL 头文件搜索目录 (-I)
 #   incdir:adapter:<相对adapter目录路径>   追加适配器头文件搜索目录 (-I)
@@ -273,7 +273,6 @@ FORBIDDEN_RTL_SRC_PATTERNS = (
     (re.compile(r"\$(?:fopen|fclose|fdump|fgets|fscanf|fread|fwrite|fdisplay|fstrobe|fmonitor)\b"), "Verilog 文件 I/O 系统任务"),
     (re.compile(r"\$(?:readmem[bh]|writemem[bh])\b"), "Verilog $readmem/$writemem 任意文件读写任务"),
     (re.compile(r"\$(?:value|test)\$plusargs\b"), "Verilog $value$plusargs/$test$plusargs 命令行参数注入"),
-    (re.compile(r"verilator[\s_]+public(?:_[a-z_]+)?\b"), "Verilator public 内部状态暴露指令"),
 )
 UNSAFE_INCLUDE_RE = re.compile(r"`include\s+[\"<]([^\">]+)[\">]")
 
@@ -397,7 +396,6 @@ FORBIDDEN_RTL_SRC_PATTERNS = (
     (re.compile(r"\$(?:fopen|fclose|fdump|fgets|fscanf|fread|fwrite|fdisplay|fstrobe|fmonitor)\b"), "Verilog 文件 I/O 系统任务"),
     (re.compile(r"\$(?:readmem[bh]|writemem[bh])\b"), "Verilog $readmem/$writemem 任意文件读写任务"),
     (re.compile(r"\$(?:value|test)\$plusargs\b"), "Verilog $value$plusargs/$test$plusargs 命令行参数注入"),
-    (re.compile(r"verilator[\s_]+public(?:_[a-z_]+)?\b"), "Verilator public 内部状态暴露指令"),
 )
 
 
@@ -448,6 +446,16 @@ try:
                 "-Wno-CASEINCOMPLETE",
                 "-Wno-UNUSED",
                 "-Wno-UNOPTFLAT",
+                "-Wno-TIMESCALEMOD",
+                "-Wno-PINMISSING",
+                "-Wno-PINCONNECTEMPTY",
+                "-Wno-BLKSEQ",
+                "-Wno-DECLFILENAME",
+                "-Wno-SYNCASYNCNET",
+                "-Wno-LITENDIAN",
+                "-Wno-LATCH",
+                "-Wno-UNSIGNED",
+                "-Wno-CMPCONST",
                 *pp_flags,
                 *src_files,
             ],
@@ -537,6 +545,9 @@ verilator \
   -o "$OUT_BIN_NAME" \
   -CFLAGS "-O3 -std=c++17 -I$REPO/cores/common -DAXI4_DUT_HEADER=\"\\\"V${TOP_MODULE}.h\\\"\" -DAXI4_DUT_CLASS=V${TOP_MODULE} -DAXI4_DEFAULT_LOG=\"\\\"${LOG_FILE}\\\"\" -DAXI4_TRAP_TAG=\"\\\"${CORE_UPPER}_TRAP\\\"\"" \
   -Wno-WIDTH -Wno-CASEINCOMPLETE -Wno-UNUSED -Wno-UNOPTFLAT \
+  -Wno-TIMESCALEMOD -Wno-PINMISSING -Wno-PINCONNECTEMPTY -Wno-BLKSEQ \
+  -Wno-DECLFILENAME -Wno-SYNCASYNCNET -Wno-LITENDIAN -Wno-LATCH \
+  -Wno-UNSIGNED -Wno-CMPCONST \
   "${VERILATOR_INC_ARGS[@]+"${VERILATOR_INC_ARGS[@]}"}" \
   "${VERILATOR_DEF_ARGS[@]+"${VERILATOR_DEF_ARGS[@]}"}" \
   "${RTL_SRCS[@]}" \
@@ -554,8 +565,8 @@ top_mod = sys.argv[2]
 
 CPP_COMMENT_RE = re.compile(r"//[^\n]*|/\*.*?\*/", re.S)
 FORBIDDEN_CPP_PATTERNS = (
-    (re.compile(r'#include\s*[<"](?!verilated|V)'), "非白名单 C/C++ 头文件引入"),
-    (re.compile(r"\bsvdpi\.h\b|__Vdpiimwrap|__Vdpiexwrap|\bVerilatedDpi\b"), "DPI-C 外部符号绑定"),
+    (re.compile(r'#include\s*[<"](?!verilated|svdpi\.h"|V)'), "非白名单 C/C++ 头文件引入"),
+    (re.compile(r"__Vdpiimwrap|__Vdpiexwrap|\bVerilatedDpi\b"), "DPI-C 外部符号绑定"),
     (re.compile(r"\bVL_SYSTEM_[A-Z0-9_]+\b"), "Verilog $system() 宿主机命令调用"),
     (re.compile(r"\bVL_(?:FOPEN|FCLOSE|FWRITE|FDISPLAY|FGETS|FSCANF|FREAD|FDUMP)_[A-Z0-9_]*\b"), "Verilog 文件 I/O 系统调用"),
     (re.compile(r"\bVL_(?:READMEM|WRITEMEM|VALUEPLUSARGS|TESTPLUSARGS)_[A-Z0-9_]*\b"), "Verilog 外部文件读写或参数注入"),
@@ -573,6 +584,32 @@ if not gen_files:
     print(f"[ERROR] Verilator 未在 {bdir} 生成预期模型源码 V{top_mod}*.cpp", file=sys.stderr)
     sys.exit(1)
 
+# 若存在 Verilator 因上游 /* verilator public */ 伴生生成的 __Dpi.h/__Dpi.cpp，强制校验其中不得包含任何真实 DPI-C 声明或实现
+dpi_hdr = bdir / f"V{top_mod}__Dpi.h"
+if dpi_hdr.is_file():
+    dpi_txt = CPP_COMMENT_RE.sub(" ", dpi_hdr.read_text(encoding="utf-8", errors="replace"))
+    dpi_body = re.sub(r'#\s*(?:ifndef|define|endif|ifdef|include)\b[^\n]*', " ", dpi_txt)
+    dpi_body = re.sub(r'extern\s+"C"\s*\{|\}', " ", dpi_body).strip()
+    if dpi_body:
+        shutil.rmtree(bdir, ignore_errors=True)
+        print(
+            f"[ERROR] 安全红线：生成的 {dpi_hdr.name} 包含非空 DPI-C 函数声明，已中止编译并清理产物",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+dpi_cpp = bdir / f"V{top_mod}__Dpi.cpp"
+if dpi_cpp.is_file():
+    dpi_cpp_txt = CPP_COMMENT_RE.sub(" ", dpi_cpp.read_text(encoding="utf-8", errors="replace"))
+    dpi_cpp_body = re.sub(r'#\s*(?:ifndef|define|endif|ifdef|include)\b[^\n]*', " ", dpi_cpp_txt).strip()
+    if dpi_cpp_body:
+        shutil.rmtree(bdir, ignore_errors=True)
+        print(
+            f"[ERROR] 安全红线：生成的 {dpi_cpp.name} 包含非空 DPI-C 导出实现，已中止编译并清理产物",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
 for gf in gen_files:
     txt = CPP_COMMENT_RE.sub(" ", gf.read_text(encoding="utf-8", errors="replace"))
     for rx, desc in FORBIDDEN_CPP_PATTERNS:
@@ -586,8 +623,12 @@ for gf in gen_files:
             sys.exit(1)
 PY
 
-# 阶段 3：C++ 降级产物审计通过，并行编译生成最终仿真器二进制
-make -C "$BUILD_DIR" -f "V${TOP_MODULE}.mk" -j 4
+# 阶段 3：C++ 降级产物审计通过，受控并行编译生成最终仿真器二进制
+MAKE_JOBS="${VERILATOR_MAKE_JOBS:-4}"
+if ! [[ "$MAKE_JOBS" =~ ^[0-9]+$ ]] || [ "$MAKE_JOBS" -lt 1 ] || [ "$MAKE_JOBS" -gt 16 ]; then
+  MAKE_JOBS=2
+fi
+make -C "$BUILD_DIR" -f "V${TOP_MODULE}.mk" -j "$MAKE_JOBS"
 
 ls -lh "$BUILD_DIR/$OUT_BIN_NAME"
 echo "[ OK ] Platform-built AXI4 Verilator simulator ready: $BUILD_DIR/$OUT_BIN_NAME"

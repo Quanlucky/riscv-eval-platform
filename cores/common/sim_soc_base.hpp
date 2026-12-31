@@ -1,12 +1,13 @@
 // cores/common/sim_soc_base.hpp
 // RISC-V 评测平台 · 统一 C++ Verilator 仿真底座（共享 1 MB SRAM + MMIO 外设 + 外部输入加载 + 内存结果区导出）
 //
-// 统一地址映射（与 Ibex simple_system / PicoRV32 / NEORV32 完全一致）：
+// 统一地址映射（低址 1 MB 可缓存 SRAM + 高位段 0xF000_0000+ 非缓存 MMIO，天然兼容粗粒度 PMA 带 Cache 核）：
 //   - 0x0010_0000 ~ 0x001F_FFFF : 1 MB SRAM（加载主程序 .bin 及可选 --load-data 外部输入）
-//   - 0x0002_0000               : SIM_CTRL_OUT  （写低 8 位输出字符到串口日志）
-//   - 0x0002_0008               : SIM_CTRL_CTRL （写 bit0=1 优雅停机，退出码 0）
-//   - 0x0003_0000 / 0x0003_0004 : TIMER_MTIME / TIMER_MTIMEH（64 位每拍自增硬件计时器）
-//   - 0x0003_0008 / 0x0003_000C : TIMER_MTIMECMP / TIMER_MTIMECMPH
+//   - 0xF002_0000               : SIM_CTRL_OUT  （写低 8 位输出字符到串口日志）
+//   - 0xF002_0008               : SIM_CTRL_CTRL （写 bit0=1 优雅停机，退出码 0）
+//   - 0xF002_0010 / 0xF002_0014 : SIM_CTRL_SYNC_ADDR / WORD（非缓存 MMIO 结果区镜像同步）
+//   - 0xF003_0000 / 0xF003_0004 : TIMER_MTIME / TIMER_MTIMEH（64 位每拍自增硬件计时器）
+//   - 0xF003_0008 / 0xF003_000C : TIMER_MTIMECMP / TIMER_MTIMECMPH
 //
 // 统一 CLI 接口：
 //   <Vsim> --bin=<image.bin> [--log=<uart.log>] [-c <max_cycles>] [--vcd=<wave.vcd>]
@@ -37,14 +38,14 @@ constexpr uint32_t kRamBase          = 0x00100000u;
 constexpr uint32_t kRamSize          = 0x00100000u;  // 1 MB
 constexpr uint32_t kResultRegionBase = 0x00180000u;  // 宿主机结果导出区起点（--dump-mem）
 constexpr uint32_t kResultRegionEnd  = kRamBase + kRamSize;
-constexpr uint32_t kSimCtrlOut       = 0x00020000u;
-constexpr uint32_t kSimCtrlHalt      = 0x00020008u;
-constexpr uint32_t kSimCtrlSyncAddr  = 0x00020010u;  // 非缓存 MMIO 结果区同步游标（仅限 [0x0018_0000, 0x0020_0000) 4B 对齐）
-constexpr uint32_t kSimCtrlSyncWord  = 0x00020014u;  // 非缓存 MMIO 结果区按字镜像写入（自动 +4，兼容 Write-Back D-Cache）
-constexpr uint32_t kTimerMtime       = 0x00030000u;
-constexpr uint32_t kTimerMtimeh      = 0x00030004u;
-constexpr uint32_t kTimerCmp         = 0x00030008u;
-constexpr uint32_t kTimerCmph        = 0x0003000Cu;
+constexpr uint32_t kSimCtrlOut       = 0xF0020000u;
+constexpr uint32_t kSimCtrlHalt      = 0xF0020008u;
+constexpr uint32_t kSimCtrlSyncAddr  = 0xF0020010u;  // 非缓存 MMIO 结果区同步游标（仅限 [0x0018_0000, 0x0020_0000) 4B 对齐）
+constexpr uint32_t kSimCtrlSyncWord  = 0xF0020014u;  // 非缓存 MMIO 结果区按字镜像写入（自动 +4，兼容 Write-Back D-Cache）
+constexpr uint32_t kTimerMtime       = 0xF0030000u;
+constexpr uint32_t kTimerMtimeh      = 0xF0030004u;
+constexpr uint32_t kTimerCmp         = 0xF0030008u;
+constexpr uint32_t kTimerCmph        = 0xF003000Cu;
 
 struct DataLoadSpec {
   std::string path;

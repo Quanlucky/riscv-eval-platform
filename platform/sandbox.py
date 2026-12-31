@@ -1090,6 +1090,11 @@ def run_test_in_docker_sandbox(
         return res
 
 
+DEFAULT_BUILD_MEMORY = "4g"
+DEFAULT_BUILD_TMPFS_MB = 1024
+DEFAULT_BUILD_JOBS = 2
+
+
 def build_sim_in_sandbox(
     *,
     core_name: str,
@@ -1097,6 +1102,8 @@ def build_sim_in_sandbox(
     rtl_dir: Path | None = None,
     out_dir: Path | None = None,
     repo_root: Path = REPO_ROOT,
+    build_memory: str | None = None,
+    build_jobs: int = DEFAULT_BUILD_JOBS,
 ) -> tuple[bool, Path | None, str]:
     """在沙箱容器内运行 `cores/<core>/adapter/build_sim.sh` 编译 Verilator 仿真器。
 
@@ -1151,6 +1158,16 @@ def build_sim_in_sandbox(
     with tempfile.TemporaryDirectory(prefix=f".sbx_sim_{core_name}_", dir=tmp_parent) as sim_stage_td:
         sim_stage_dir = Path(sim_stage_td).resolve()
         cname = f"riscv-eval-buildsim-{uuid.uuid4().hex[:10]}"
+        if build_memory is not None:
+            eff_build_mem = format_docker_memory(build_memory)
+        else:
+            default_build_bytes = parse_size_to_bytes(DEFAULT_BUILD_MEMORY)
+            eff_build_mem = (
+                cfg.normalized_memory
+                if parse_size_to_bytes(cfg.memory) >= default_build_bytes
+                else DEFAULT_BUILD_MEMORY
+            )
+        eff_build_jobs = max(1, min(16, int(build_jobs)))
         cmd: list[str] = [
             eff_docker_bin,
             "run",
@@ -1162,11 +1179,11 @@ def build_sim_in_sandbox(
             "--cap-drop=ALL",
             "--security-opt=no-new-privileges:true",
             f"--cpus={cfg.cpus}",
-            f"--memory={cfg.normalized_memory}",
-            f"--memory-swap={cfg.normalized_memory}",
+            f"--memory={eff_build_mem}",
+            f"--memory-swap={eff_build_mem}",
             f"--pids-limit={max(cfg.pids_limit, 256)}",
             f"--ulimit=fsize={max(cfg.fsize_bytes, 512 * 1024 * 1024)}:{max(cfg.fsize_bytes, 512 * 1024 * 1024)}",
-            f"--tmpfs=/tmp:rw,nosuid,nodev,mode=1777,size={max(cfg.tmpfs_mb, 512)}m",
+            f"--tmpfs=/tmp:rw,nosuid,nodev,mode=1777,size={max(cfg.tmpfs_mb, DEFAULT_BUILD_TMPFS_MB)}m",
             "-w",
             "/workspace",
         ]
@@ -1212,6 +1229,7 @@ def build_sim_in_sandbox(
             "-v", _container_mount_arg(host_rtl, "/ext_rtl", readonly=True, docker_bin=eff_docker_bin),
             "-v", _container_mount_arg(sim_stage_dir, "/sim_out", readonly=False, docker_bin=eff_docker_bin),
             "-e", "HOME=/tmp",
+            "-e", f"VERILATOR_MAKE_JOBS={eff_build_jobs}",
             "-e", f"{local_env}=/ext_rtl",
             "-e", f"{build_dir_env}=/tmp/verilator_build",
             cfg.image,
@@ -1505,7 +1523,8 @@ def main() -> int:
     p_sim.add_argument("--out-dir", type=Path, default=None, help="可选：自定义输出目录")
     p_sim.add_argument("--image", default=DEFAULT_SANDBOX_IMAGE, help=f"镜像标签（默认 {DEFAULT_SANDBOX_IMAGE}）")
     p_sim.add_argument("--cpus", type=float, default=2.0, help="构建 CPU 配额")
-    p_sim.add_argument("--memory", default="2g", help="构建内存配额（默认 2g）")
+    p_sim.add_argument("--memory", default=DEFAULT_BUILD_MEMORY, help=f"构建内存配额（默认 {DEFAULT_BUILD_MEMORY}，防止大型带 Cache 核并行编译 OOM）")
+    p_sim.add_argument("--jobs", type=int, default=DEFAULT_BUILD_JOBS, help=f"容器内 make 并行编译作业数（默认 {DEFAULT_BUILD_JOBS}）")
     p_sim.add_argument("--docker-bin", default=DEFAULT_DOCKER_BIN, help="docker CLI 路径")
 
     p_st = sub.add_parser("selftest", help="运行 6 项真实容器隔离与配额故障注入自检")
@@ -1554,6 +1573,8 @@ def main() -> int:
             cfg=cfg,
             rtl_dir=args.rtl_dir,
             out_dir=args.out_dir,
+            build_memory=args.memory,
+            build_jobs=args.jobs,
         )
         print(f"[{'OK' if ok else 'FAIL'}] {msg}")
         return 0 if ok else 1

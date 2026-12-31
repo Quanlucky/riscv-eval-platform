@@ -575,7 +575,7 @@ class TestHiddenVisibilityAntiCheat(unittest.TestCase):
             for leak in ("ANTI_CHEAT", "1600", "2200", "TIMER_MTIME", "priv_suite"):
                 self.assertNotIn(leak, res_hid.reason)
 
-            # 模拟顶层劫持 0x00030000（0 次主机计时器读取）在隐藏用例下同样安全脱敏
+            # 模拟顶层劫持 0xF0030000（0 次主机计时器读取）在隐藏用例下同样安全脱敏
             (run_dir / "sim_stdout.txt").write_text(
                 "Executed cycles: 2200\nHost timer reads: count=0 span=0\n",
                 encoding="utf-8",

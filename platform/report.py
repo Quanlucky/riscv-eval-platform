@@ -5045,7 +5045,7 @@ body {
         <div class="contract-title"><span>🧱 同一硬件仿真底座</span><span class="badge ${fc.memory_map_consistent ? "st-PASS" : "st-TIMEOUT"}">${fc.memory_map_consistent ? "6/6 一致" : "存在差异"}</span></div>
         <div class="contract-body">
           RAM <code>${esc(mm.ram_base || "0x00100000")}</code> (1 MB) · Entry <code>${esc(mm.entry || "0x00100080")}</code><br>
-          UART <code>${esc(mm.uart_out || "0x00020000")}</code> · HALT <code>${esc(mm.halt_addr || "0x00020008")}</code> · 统一 MMIO 计时 <code>${esc(mm.timer_base || "0x00030000")}</code><br>
+          UART <code>${esc(mm.uart_out || "0xF0020000")}</code> · HALT <code>${esc(mm.halt_addr || "0xF0020008")}</code> · 统一 MMIO 计时 <code>${esc(mm.timer_base || "0xF0030000")}</code><br>
           统一频率折算：<code>${fc.freq_mhz || 100} MHz</code> · 目标统一总线：<code>${esc(fc.bus_protocol_target || "AXI4")}</code>
         </div>
       </div>

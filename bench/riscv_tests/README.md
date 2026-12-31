@@ -1,6 +1,6 @@
 # `bench/riscv_tests/` — ISA 指令合规层（精选 20 用例：11 RV32UI + 8 RV32UM + 1 RV32UC）
 
-本目录收录从官方 `riscv-software-src/riscv-tests`（commit `5cb0e0f`，BSD-3-Clause，见 [LICENSE](LICENSE)）精选的 **20 个**纯用户态 L1 汇编指令合规测试（11 个 `RV32UI` + 8 个 `RV32UM` + 1 个 `RV32UC`），上游 `.S` 测试主体**一字未改**，通过 `env/` 目录（及各核 `cores/*/sw/riscv_test.h`）统一采用外置 MMIO 计时器（`TIMER_MTIME @ 0x0003_0000`）零侵入运行。
+本目录收录从官方 `riscv-software-src/riscv-tests`（commit `5cb0e0f`，BSD-3-Clause，见 [LICENSE](LICENSE)）精选的 **20 个**纯用户态 L1 汇编指令合规测试（11 个 `RV32UI` + 8 个 `RV32UM` + 1 个 `RV32UC`），上游 `.S` 测试主体**一字未改**，通过 `env/` 目录（及平台受保护 `cores/common/sw/riscv_test.h`）统一采用外置 MMIO 计时器（`TIMER_MTIME @ 0xF003_0000`）零侵入运行。
 
 ## 目录结构
 

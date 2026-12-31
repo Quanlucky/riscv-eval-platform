@@ -1135,6 +1135,13 @@ class TestSandboxSecurityHardening(unittest.TestCase):
             self.assertIn("/workspace/cores/common/build_axi4_sim.sh", joined_build)
             self.assertIn("--core decl_core", joined_build)
             self.assertIn("/tmp/verilator_build", joined_build)
+            self.assertIn("--memory=4g", captured_build_cmd[0])
+            self.assertIn("--memory-swap=4g", captured_build_cmd[0])
+            self.assertIn("VERILATOR_MAKE_JOBS=2", captured_build_cmd[0])
+            self.assertTrue(
+                any(a.startswith("--tmpfs=/tmp:") and "size=1024m" in a for a in captured_build_cmd[0]),
+                f"Expected >=1024m tmpfs for build-sim, got: {captured_build_cmd[0]}",
+            )
 
     def test_sandbox_isolated_out_mount_blocks_symlink_quota_bypass_and_probe_tamper(self) -> None:
         import shutil

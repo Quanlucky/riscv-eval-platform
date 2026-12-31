@@ -5,22 +5,22 @@
  *   2. 跳过上游 env/p 中 Ibex 未实现的特权 CSR（mnstatus/satp/medeleg/pmp）与 U-mode mret，
  *      全程运行在 M 模式，并按 Ibex 要求将 mtvec 设为 256 字节对齐的向量模式 (_vectors_start | 1)；
  *   3. 保留完整 tohost 协议（PASS: tohost=1；FAIL: tohost=(TESTNUM<<1)|1），同时在 ecall/异常
- *      入口立即冻结 mcycle/minstret 计数器，将结果通过 SIM_CTRL_OUT (0x20000) 按平台统一格式打印：
+ *      入口立即冻结 mcycle/minstret 计数器，将结果通过 SIM_CTRL_OUT (0xF0020000) 按平台统一格式打印：
  *        BENCH_BEGIN <name>
  *        TOHOST=<8-hex>
  *        CYCLES=<8-hex>
  *        INSTRET=<8-hex>
  *        RESULT: PASS | FAIL <8-hex>
- *      最后向 SIM_CTRL_CTRL (0x20008) 写 1 优雅停机，避免 PASS/FAIL 写 tohost 最低位均为 1 导致无法区分。
+ *      最后向 SIM_CTRL_CTRL (0xF0020008) 写 1 优雅停机，避免 PASS/FAIL 写 tohost 最低位均为 1 导致无法区分。
  */
 
 #ifndef _ENV_IBEX_RISCV_TEST_H
 #define _ENV_IBEX_RISCV_TEST_H
 
 /* Ibex/NEORV32 simple_system 统一 MMIO 地址（见 simple_system_regs.h） */
-#define SIM_CTRL_OUT_ADDR   0x20000
-#define SIM_CTRL_HALT_ADDR  0x20008
-#define TIMER_MTIME_ADDR    0x30000
+#define SIM_CTRL_OUT_ADDR   0xF0020000
+#define SIM_CTRL_HALT_ADDR  0xF0020008
+#define TIMER_MTIME_ADDR    0xF0030000
 
 /* 标准 RISC-V 同步异常原因码 */
 #define CAUSE_MISALIGNED_LOAD   4

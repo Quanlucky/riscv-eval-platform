@@ -69,7 +69,9 @@ static void test_axi4_lite_and_mmio() {
   assert(axi.outputs().rvalid == 0);
   assert(axi.outputs().arready == 1);
 
-  // 2) 读 MMIO TIMER_MTIME (0x0003_0000)
+  // 2) 读高位非缓存 MMIO TIMER_MTIME (0xF003_0000)
+  static_assert(kSimCtrlOut == 0xF0020000u, "MMIO SIM_CTRL_OUT must reside in high uncached region 0xF002_0000");
+  static_assert(kTimerMtime == 0xF0030000u, "MMIO TIMER_MTIME must reside in high uncached region 0xF003_0000");
   in.arvalid = 1;
   in.araddr  = kTimerMtime;
   assert(axi.tick(in, ++cyc));
@@ -527,7 +529,7 @@ static void test_boundary_4kb_fixed_len_and_head_tail_mtime() {
 }
 
 static void test_wb_mmio_memsync_and_ibus_speculative_decerr() {
-  // 1) 非缓存 MMIO 结果区镜像同步 (0x0002_0010 / 0x0002_0014)：兼容 Write-Back D-Cache 停机导出
+  // 1) 非缓存 MMIO 结果区镜像同步 (0xF002_0010 / 0xF002_0014)：兼容 Write-Back D-Cache 停机导出
   {
     auto cfg = make_tmp_cfg("memsync");
     UnifiedMemoryBus bus;
@@ -606,6 +608,56 @@ static void test_wb_mmio_memsync_and_ibus_speculative_decerr() {
     in.arburst = kAxiBurstWrap;
     assert(!ibus.tick(in, ++cyc));
     assert(ibus.has_error());
+  }
+  // 3) 单口读写 AXI4 (m_axi, allow_oob_read_decerr=true)：投机越界读仅返回 DECERR+0 并允许恢复，
+  //    但越界写仍必须严格中止仿真，确保单口带 Cache/预测核与安全红线同时满足
+  {
+    auto cfg = make_tmp_cfg("single_spec");
+    UnifiedMemoryBus bus;
+    assert(bus.init(cfg));
+    Axi4SlavePort m_axi(bus, cfg, "m_axi", false, 0xA1400001u, true, true);
+    uint64_t cyc = 0;
+
+    // 3a) 越界读低地址 0x0002_0000（旧低址 MMIO 已废弃为未映射区）-> 返回 DECERR+0 不中止
+    Axi4MasterSignals in{};
+    in.arvalid = 1;
+    in.arid    = 2;
+    in.araddr  = 0x00020000u;
+    in.arlen   = 0;
+    in.arsize  = 2;
+    in.arburst = kAxiBurstIncr;
+    in.rready  = 1;
+    assert(m_axi.tick(in, ++cyc));
+    assert(!m_axi.has_error());
+    assert(m_axi.outputs().rvalid == 1);
+    assert(m_axi.outputs().rresp == kAxiRespDecerr);
+    assert(m_axi.outputs().rdata == 0u);
+    assert(m_axi.oob_read_decerr_beats() == 1);
+    in.arvalid = 0;
+    assert(m_axi.tick(in, ++cyc));
+
+    // 3b) 恢复合法高位 MMIO 计时器读 -> RRESP=OKAY
+    in.arvalid = 1;
+    in.araddr  = kTimerMtime;
+    assert(m_axi.tick(in, ++cyc));
+    assert(!m_axi.has_error());
+    assert(m_axi.outputs().rvalid == 1);
+    assert(m_axi.outputs().rresp == kAxiRespOkay);
+    assert(m_axi.outputs().rdata == static_cast<uint32_t>(cyc));
+    in.arvalid = 0;
+    assert(m_axi.tick(in, ++cyc));
+
+    // 3c) 越界写必须严格中止
+    in = Axi4MasterSignals{};
+    in.awvalid = 1;
+    in.awaddr  = 0x00020000u;
+    in.wvalid  = 1;
+    in.wdata   = 0x41u;
+    in.wstrb   = 0xFu;
+    in.wlast   = 1;
+    in.bready  = 1;
+    assert(!m_axi.tick(in, ++cyc));
+    assert(m_axi.has_error());
   }
   std::cout << "[ OK ] test_wb_mmio_memsync_and_ibus_speculative_decerr\n";
 }

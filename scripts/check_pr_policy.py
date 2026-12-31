@@ -88,9 +88,9 @@ STANDARD_MEMORY_MAP = {
     "ram_base": 0x00100000,
     "ram_size": 0x00100000,
     "entry": 0x00100080,
-    "uart_out": 0x00020000,
-    "halt_addr": 0x00020008,
-    "timer_base": 0x00030000,
+    "uart_out": 0xF0020000,
+    "halt_addr": 0xF0020008,
+    "timer_base": 0xF0030000,
 }
 
 # 参赛核 PR 禁止在 adapter/ 下提交任何宿主机可执行代码（强制由平台 build_axi4_sim.sh 与 run_axi4_core.sh 接管）
@@ -250,13 +250,9 @@ def _find_non_finite_floats(obj: Any, prefix: str = "") -> list[str]:
     return bad
 
 
-def _load_codeowners_maintainers(repo_root: Path) -> set[str]:
-    """解析 .github/CODEOWNERS 中声明的仓库维护者账号（小写，去 @ 前缀）。"""
-    co_path = repo_root / ".github" / "CODEOWNERS"
-    if not co_path.is_file():
-        return set()
+def _parse_codeowners_text(text: str) -> set[str]:
     owners: set[str] = set()
-    for raw in co_path.read_text(encoding="utf-8", errors="replace").splitlines():
+    for raw in text.splitlines():
         line = raw.split("#", 1)[0].strip()
         if not line:
             continue
@@ -264,6 +260,31 @@ def _load_codeowners_maintainers(repo_root: Path) -> set[str]:
             if tok.startswith("@") and "/" not in tok:
                 owners.add(tok[1:].strip().lower())
     return owners
+
+
+def _load_codeowners_maintainers(repo_root: Path, base_ref: str = "") -> set[str]:
+    """解析 .github/CODEOWNERS 中声明的仓库维护者账号（小写，去 @ 前缀）。
+
+    当处于 PR 基线比对场景（传入 base_ref）时，强制从基线提交（origin/<base_ref> 或 <base_ref>）
+    读取受信任的 .github/CODEOWNERS，防止外部 PR 在自身 HEAD 中篡改 CODEOWNERS 自提权限。
+    """
+    ref = base_ref.strip()
+    if ref and not ref.startswith("-") and ".." not in ref and re.fullmatch(r"[A-Za-z0-9._/-]+", ref):
+        for target in (f"origin/{ref}:.github/CODEOWNERS", f"{ref}:.github/CODEOWNERS"):
+            res = subprocess.run(
+                ["git", "show", target],
+                cwd=repo_root,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if res.returncode == 0:
+                return _parse_codeowners_text(res.stdout)
+        return set()
+    co_path = repo_root / ".github" / "CODEOWNERS"
+    if not co_path.is_file():
+        return set()
+    return _parse_codeowners_text(co_path.read_text(encoding="utf-8", errors="replace"))
 
 
 def check_core_directory(
@@ -329,6 +350,14 @@ def check_core_directory(
     if cycles_src != "mmio_timer":
         errors.append(
             f"cores/{core_name}/core.yaml: metrics_support.cycles_source 必须为 'mmio_timer'（当前为 '{cycles_src}'）"
+        )
+
+    isa_exts = set((doc.get("isa") or {}).get("extensions") or [])
+    instret_src = str((doc.get("metrics_support") or {}).get("instret_source", "none") or "none").strip()
+    if "Zicsr" in isa_exts and "Zicntr" not in isa_exts and instret_src != "none":
+        errors.append(
+            f"cores/{core_name}/core.yaml: 声明了 Zicsr 但未声明 Zicntr 时，"
+            f"metrics_support.instret_source 必须为 'none'（当前为 '{instret_src}'，否则公开测试读取 minstret/rdinstret 会触发非法指令异常）"
         )
 
     # 1.2 memory_map 6 项平台统一地址契约强校验
@@ -589,6 +618,7 @@ def check_pr_changed_paths(
     repo_root: Path | None = None,
     pr_author: str = "",
     event_name: str = "",
+    base_ref: str = "",
 ) -> tuple[list[str], list[str]]:
     """返回 (violations, detected_pr_cores)。"""
     norm_files = [re.sub(r"^(?:\./)+", "", f.replace("\\", "/")) for f in changed_files if f.strip()]
@@ -615,22 +645,27 @@ def check_pr_changed_paths(
         if m2 and m2.group(1) not in ("picorv32", "axi4_core"):
             pr_cores.add(m2.group(1))
 
-    if maintainer_mode:
+    is_pr_context = (event_name == "pull_request") or bool(pr_author.strip())
+    author_norm = pr_author.strip().lower()
+    is_codeowner_maintainer = False
+    if is_pr_context and author_norm:
+        # 若未提供 base_ref 且当前 PR 改动了 .github/CODEOWNERS，拒绝信任工作区中被修改的 CODEOWNERS
+        if base_ref.strip() or ".github/CODEOWNERS" not in norm_set:
+            maintainers = _load_codeowners_maintainers(repo_root or REPO_ROOT, base_ref=base_ref)
+            is_codeowner_maintainer = author_norm in maintainers
+
+    if maintainer_mode or is_codeowner_maintainer:
         return early_violations, sorted(pr_cores)
 
     if not pr_cores:
         violations = list(early_violations)
-        is_pr_context = (event_name == "pull_request") or bool(pr_author.strip())
         if norm_files and is_pr_context:
-            maintainers = _load_codeowners_maintainers(repo_root or REPO_ROOT)
-            author_norm = pr_author.strip().lower()
-            if not (author_norm and author_norm in maintainers):
-                for f in norm_files:
-                    if f.startswith(PROTECTED_PREFIXES) or f.startswith("flow/"):
-                        violations.append(f"外部 PR 未经维护者授权严禁修改受保护平台文件: {f}")
+            for f in norm_files:
+                if f.startswith(PROTECTED_PREFIXES) or f.startswith("flow/"):
+                    violations.append(f"外部 PR 未经维护者授权严禁修改受保护平台文件: {f}")
         return violations, []
 
-    # 当 PR 涉及参赛新核提交时，强制锁定只允许修改所属新核目录与 THIRD_PARTY_NOTICES.md（禁止提交自定义 flow/run_<core>.sh）
+    # 当外部/非维护者 PR 涉及参赛新核提交时，强制锁定只允许修改所属新核目录与 THIRD_PARTY_NOTICES.md（禁止提交自定义 flow/run_<core>.sh）
     violations = list(early_violations)
     allowed_exact = {"THIRD_PARTY_NOTICES.md"}
     allowed_prefixes = tuple(f"cores/{c}/" for c in pr_cores)
@@ -655,6 +690,7 @@ def run_policy_check(
     allow_ppa: bool = False,
     pr_author: str = "",
     event_name: str = "",
+    base_ref: str = "",
 ) -> list[str]:
     errors: list[str] = []
     pr_cores: list[str] = []
@@ -665,6 +701,7 @@ def run_policy_check(
             repo_root=repo_root,
             pr_author=pr_author,
             event_name=event_name,
+            base_ref=base_ref,
         )
         errors.extend(path_errs)
 
@@ -716,6 +753,7 @@ def main(argv: list[str] | None = None) -> int:
         allow_ppa=args.allow_ppa,
         pr_author=pr_author,
         event_name=event_name,
+        base_ref=base_ref,
     )
     if errors:
         print(f"[FAIL] 参赛准入与防作弊策略检查拦截到 {len(errors)} 项违规：", file=sys.stderr)

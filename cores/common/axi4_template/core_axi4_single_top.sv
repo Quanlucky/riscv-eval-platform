@@ -6,7 +6,7 @@
 //   2. 在内部例化你的处理器核（确保复位首条取指 PC = 32'h0010_0080）；
 //   3. 若被测核仅为 AXI4-Lite（单拍无突发），按下方注释将 *id=4'd0 / *len=8'd0 / *size=3'd2 / *burst=2'b01 / wlast=1'b1 接死即可；
 //   4. 无需编写 sim_main.cpp，直接在 build_sim.sh 中编译 cores/common/axi4_template/sim_main_single.cpp！
-`timescale 1ns / 1ps
+//   注：省略 `timescale 以避免与无 timescale 上游 SystemVerilog 文件混编触发 TIMESCALEMOD 告警。
 
 module core_axi4_single_top (
   input  wire        clk,

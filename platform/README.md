@@ -22,7 +22,7 @@ platform/
 
 ## 内置公开声明式测试组合（`platform/suites/`）
 
-公开主仓内置 **28 项纯用户态 L1 功能合规测试**（`11 rv32ui + 8 rv32um + 1 rv32uc_rvc + 8 custom`，零 `Zicsr` 依赖，统一外置 MMIO `TIMER_MTIME` `0x0003_0000` 计时）；私有隐藏性能基准集通过 `--extra-bench-dir <private_perf_dir>` 在受控隔离环境中动态挂载。
+公开主仓内置 **28 项纯用户态 L1 功能合规测试**（`11 rv32ui + 8 rv32um + 1 rv32uc_rvc + 8 custom`，零 `Zicsr` 依赖，统一外置 MMIO `TIMER_MTIME` `0xF003_0000` 计时）；私有隐藏性能基准集通过 `--extra-bench-dir <private_perf_dir>` 在受控隔离环境中动态挂载。
 
 | 组合文件 | 短名 | 定位 (`category`) | 公开用例数 | 用途说明 |
 | :--- | :---: | :---: | ---: | :--- |

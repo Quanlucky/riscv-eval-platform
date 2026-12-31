@@ -9,7 +9,7 @@
 1. **禁止直接向 `main` 分支推送**：所有变更必须通过新建特性分支（或 Fork 仓库）发起 **Pull Request (PR)**，经 GitHub Actions 全量门禁通过与维护者审核后合入。
 2. **禁止拷贝外部处理器整份 RTL 源码入库**：参评核 RTL 源码统一托管于独立上游公开仓库，在 `core.yaml` 中锁定 **40 位完整 Git Commit SHA**，仓内仅提交轻量 `core.yaml`、总线适配包装层 `adapter/` 与构建运行配置。
 3. **严禁触碰受保护的平台评测底座与红线文件**：参赛新核 PR 严禁修改 `platform/`、`cores/common/`、`bench/`、`scripts/`、`history/`、`.github/` 等受 `CODEOWNERS` 与策略门禁保护的路径；任何商业 PDK/EDA 文件（`.lib`/`.db`/`.gds`/`.lef`/`.spef`/`.sdf`）与构建波形产物（`build/`、`*.elf`、`*.vcd`）一律禁止入库。
-4. **严禁篡改计时契约或编译优化口径**：所有参评核必须使用平台统一外置 `TIMER_MTIME`（`0x0003_0000`）计时且与 C++ 主机底座采样严格一致，标准榜固定 `-O2` 优化，禁止虚报 ISA/特权模式或私填未经认证的物理 `ppa` 数据。
+4. **严禁篡改计时契约或编译优化口径**：所有参评核必须使用平台统一外置 `TIMER_MTIME`（`0xF003_0000`）计时且与 C++ 主机底座采样严格一致，标准榜固定 `-O2` 优化，禁止虚报 ISA/特权模式或私填未经认证的物理 `ppa` 数据。
 5. **提交前必跑本地准入自检**：详见 [`docs/core-onboarding.md`](docs/core-onboarding.md) 第五节。
 
 ---

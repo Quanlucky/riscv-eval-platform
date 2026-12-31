@@ -4,7 +4,7 @@
  *   - 0x0010_0000 ~ 0x0012_FFFF (192 kB): 程序区 ram（.vectors/.text/.rodata/.data/.bss）【可缓存】
  *   - 0x0013_0000 ~ 0x0013_7FFF ( 32 kB): 栈区 stack（_stack_start = 0x0013_8000，跨核同地址零偏差）【可缓存】
  *   - 0x0014_0000 ~ 0x0017_FFFF (256 kB): 外部测试输入加载预留区（--load-data）【可缓存；以上三段合为完整 512 kB 对齐区 addr[31:19]==13'h0002】
- *   - 0x0018_0000 ~ 0x001F_FFFF (512 kB): 宿主机内存结果区与签名导出区（--dump-mem）【Write-Back D-Cache 核建议设为非缓存/写穿，或在 core.yaml 声明 policy: wb 由平台自动经 0x0002_0010/0x0002_0014 非缓存镜像同步】
+ *   - 0x0018_0000 ~ 0x001F_FFFF (512 kB): 宿主机内存结果区与签名导出区（--dump-mem）【Write-Back D-Cache 核建议设为非缓存/写穿，或在 core.yaml 声明 policy: wb 由平台自动经 0xF002_0010/0xF002_0014 非缓存镜像同步】
  */
 OUTPUT_ARCH(riscv)
 
@@ -21,7 +21,7 @@ _stack_start = ORIGIN(stack) + LENGTH(stack);
 _entry_point = _vectors_start + 0x80;
 ENTRY(_entry_point)
 
-tohost   = 0x20008;
+tohost   = 0xF0020008;
 fromhost = _stack_start + 0x10;
 
 SECTIONS

@@ -418,9 +418,9 @@ STANDARD_MEMORY_MAP = {
     "ram_base": 0x00100000,
     "ram_size": 0x00100000,
     "entry": 0x00100080,
-    "uart_out": 0x00020000,
-    "halt_addr": 0x00020008,
-    "timer_base": 0x00030000,
+    "uart_out": 0xF0020000,
+    "halt_addr": 0xF0020008,
+    "timer_base": 0xF0030000,
 }
 
 HIDDEN_ALIAS_RE = re.compile(r"^hidden_(?:perf|func)_(?:\d{2,}|[0-9a-f]{8})$")
@@ -434,8 +434,9 @@ MIN_LIBC_DIR = REPO_ROOT / "bench" / "common" / "min_libc"
 def needs_wb_mmio_memsync(core_cfg: CoreConfig, chk_cfg: dict | None) -> bool:
     """判断当前核在 memory_compare/signature 测试停表后是否需要启用非缓存 MMIO 结果区镜像同步。
 
-    Write-Back（及未标明写穿的 D-Cache）核若未将 0x0018_0000~0x001F_FFFF 设为非缓存，停机瞬间脏行会滞留核内 D-Cache；
-    自动注入 -DBENCH_MMIO_MEMSYNC 可在停表后无侵入兼容宿主机 --dump-mem 校验，且不影响无 Cache / 纯 I-Cache / 写穿核。
+    Write-Back（含 unified 或未标明写穿的 D-Cache）核若未将 0x0018_0000~0x001F_FFFF 设为非缓存，停机瞬间脏行会滞留核内 Cache；
+    自动注入 -DBENCH_MMIO_MEMSYNC 可在停表后经高位非缓存 MMIO (0xF002_0010/0xF002_0014) 无侵入兼容宿主机 --dump-mem 校验，
+    且不影响无 Cache / 纯 I-Cache / 显式写穿核。
     """
     if not isinstance(chk_cfg, dict) or chk_cfg.get("mode") not in ("memory_compare", "signature"):
         return False
@@ -443,13 +444,15 @@ def needs_wb_mmio_memsync(core_cfg: CoreConfig, chk_cfg: dict | None) -> bool:
     if not cinfo.get("has_cache"):
         return False
     policy = str(cinfo.get("policy") or "none").lower()
-    if policy == "wb":
+    if policy in ("wb", "unified"):
         return True
     try:
         dc_kb = float(cinfo.get("dcache_kb") or 0)
     except (TypeError, ValueError):
         dc_kb = 0.0
-    return dc_kb > 0.0 and policy != "wt"
+    if dc_kb > 0.0 and policy != "wt":
+        return True
+    return policy == "other" and float(cinfo.get("icache_kb") or 0) <= 0.0
 
 
 def build_define_cflags(
@@ -1105,7 +1108,7 @@ def verify_host_timer_integrity(
     if t_reads < 2:
         return (
             f"[ANTI_CHEAT] 声明 mmio_timer 计时，但主机底座仅观测到 {t_reads} 次 TIMER_MTIME 读取"
-            "（疑似顶层拦截 0x00030000 或伪造串口周期日志）"
+            "（疑似顶层拦截 0xF0030000 或伪造串口周期日志）"
         )
 
     if t_span is not None and reported_cycles > t_span + tolerance:
@@ -3734,7 +3737,7 @@ def build_comparison_report(
     }
     fairness_contract = {
         "freq_mhz": 100,
-        "timing_source": "mmio_timer (TIMER_MTIME @ 0x00030000)",
+        "timing_source": "mmio_timer (TIMER_MTIME @ 0xF0030000)",
         "compiler_policy": "标准榜统一 -O2（消除多编译档位重复计权）；性能极限榜允许不同编译优化方式",
         "bus_protocol_target": "AXI4 (兼容 AXI4-Lite 单拍子集)",
         "standard_isa_classes": list(STANDARD_ISA_CLASSES),
@@ -4436,7 +4439,7 @@ def build_comparison_report(
         report_heading,
         "",
         f"- 生成时间：`{datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}`",
-        f"- 统一频率与计时口径：`100 MHz`（`1 us = 100 cycles`），全量采用 **MMIO `TIMER_MTIME` (`0x00030000`)** 计时；标准榜统一 `-O2` 编译并按 `RV32I / RV32IM / RV32IMC` 三类分榜；性能基线核：`{base_cfg.name}` (`100.0` 分 / `1.00x`)。",
+        f"- 统一频率与计时口径：`100 MHz`（`1 us = 100 cycles`），全量采用 **MMIO `TIMER_MTIME` (`0xF0030000`)** 计时；标准榜统一 `-O2` 编译并按 `RV32I / RV32IM / RV32IMC` 三类分榜；性能基线核：`{base_cfg.name}` (`100.0` 分 / `1.00x`)。",
         f"- ISA 赛道分布：{tracks_summary}",
     ]
     if suite_cfg is not None:
