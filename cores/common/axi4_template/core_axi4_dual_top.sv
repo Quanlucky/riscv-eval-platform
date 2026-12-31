@@ -6,7 +6,7 @@
 //   - 本科生课程自研五级流水线（取指口接 i_axi_*，访存口接 d_axi_*，各自支持独立并发与突发/单拍）。
 // 使用方式：
 //   无需编写 sim_main.cpp，直接在 build_sim.sh 中编译 cores/common/axi4_template/sim_main_dual.cpp！
-`timescale 1ns / 1ps
+//   注：省略 `timescale 以避免与无 timescale 上游 SystemVerilog 文件混编触发 TIMESCALEMOD 告警。
 
 module core_axi4_dual_top (
   input  wire        clk,

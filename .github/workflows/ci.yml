@@ -458,39 +458,22 @@ jobs:
           if src_dir.parent != repo.parent or src_dir == repo:
               raise SystemExit(f"[SECURITY] Resolved src_dir escapes sibling boundary: {src_dir}")
 
-          build_txt = build_sh.read_text(encoding="utf-8", errors="ignore") if build_sh.is_file() else ""
-          lang = str(microarch.get("language", "")).strip().lower()
-          need_ghdl = "true" if (lang == "vhdl" or "ghdl" in build_txt) else "false"
-          need_fusesoc = "true" if "fusesoc" in build_txt else "false"
-
           with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as ef:
               ef.write(f"BASELINE_CORE={baseline}\n")
               ef.write(f"CORE_UPSTREAM={upstream_url}\n")
               ef.write(f"CORE_COMMIT={commit}\n")
               ef.write(f"CORE_SRC_DIR={src_dir}\n")
-              ef.write(f"NEED_GHDL={need_ghdl}\n")
-              ef.write(f"NEED_FUSESOC={need_fusesoc}\n")
               if local_env:
                   ef.write(f"{local_env}={src_dir}\n")
 
           print(f"[INFO] target={core} baseline={baseline} upstream={upstream_url} commit={commit}")
-          print(f"[INFO] src_dir={src_dir} need_ghdl={need_ghdl} need_fusesoc={need_fusesoc}")
+          print(f"[INFO] src_dir={src_dir}")
           PY
 
-      - name: Install Verilator, RISC-V GCC & optional RTL tools
+      - name: Install Verilator & RISC-V GCC toolchain
         run: |
           sudo apt-get update
-          PKGS="verilator gcc-riscv64-unknown-elf"
-          if [ "$NEED_GHDL" = "true" ]; then
-            PKGS="$PKGS ghdl-mcode"
-          fi
-          if [ "$NEED_FUSESOC" = "true" ]; then
-            PKGS="$PKGS libelf-dev zlib1g-dev"
-          fi
-          sudo apt-get install -y $PKGS
-          if [ "$NEED_FUSESOC" = "true" ]; then
-            pip install fusesoc packaging
-          fi
+          sudo apt-get install -y verilator gcc-riscv64-unknown-elf
           verilator --version
           riscv64-unknown-elf-gcc --version | head -n 2
 
@@ -540,15 +523,11 @@ jobs:
 
       - name: Build isolated evaluation Docker sandbox & compile simulators
         run: |
-          INSTALL_GHDL_FLAG=0
-          if [ "$NEED_GHDL" = "true" ]; then
-            INSTALL_GHDL_FLAG=1
-          fi
-          INSTALL_GHDL="$INSTALL_GHDL_FLAG" bash docker/build_image.sh
+          bash docker/build_image.sh
           if [ ! -x "$PICORV32_SIM" ]; then
-            python3 platform/sandbox.py build-sim --core picorv32 --rtl-dir "$PICORV32_DIR" --out-dir "$PICORV32_BUILD_DIR"
+            python3 platform/sandbox.py build-sim --core picorv32 --rtl-dir "$PICORV32_DIR" --out-dir "$PICORV32_BUILD_DIR" --memory 4g --jobs 2
           fi
-          python3 platform/sandbox.py build-sim --core "$TARGET_CORE" --rtl-dir "$CORE_SRC_DIR"
+          python3 platform/sandbox.py build-sim --core "$TARGET_CORE" --rtl-dir "$CORE_SRC_DIR" --memory 4g --jobs 2
 
       - name: Run hardware ISA probe in network-disabled Docker sandbox (${{ matrix.core }} vs baseline)
         run: |
