@@ -2090,6 +2090,36 @@ class TestAntiCheatAndPRPolicy(unittest.TestCase):
             )
             self.assertEqual(maint_errs, [])
 
+            # 2b) 维护者跨模块平台契约迁移 PR（同时改平台底座与既有核 core.yaml）放行路径但仍识别受影响核；
+            #     外部参赛者同名跨模块修改或篡改 .github/CODEOWNERS 自提权限必须继续拦截
+            maint_cross_errs, maint_cross_cores = pol.check_pr_changed_paths(
+                ["platform/runner.py", "cores/common/sim_soc_base.hpp", "cores/ibex_yq/core.yaml"],
+                repo_root=fake_repo,
+                pr_author="panxg33-eng",
+                event_name="pull_request",
+            )
+            self.assertEqual(maint_cross_errs, [])
+            self.assertEqual(maint_cross_cores, ["ibex_yq"])
+
+            ext_cross_errs, ext_cross_cores = pol.check_pr_changed_paths(
+                ["platform/runner.py", "cores/ibex_yq/core.yaml"],
+                repo_root=fake_repo,
+                pr_author="random_outsider",
+                event_name="pull_request",
+            )
+            self.assertEqual(ext_cross_cores, ["ibex_yq"])
+            self.assertTrue(any("受保护平台文件" in e for e in ext_cross_errs))
+
+            (fake_repo / ".github" / "CODEOWNERS").write_text("* @panxg33-eng @evil_user\n", encoding="utf-8")
+            tamper_errs, _ = pol.check_pr_changed_paths(
+                [".github/CODEOWNERS", "platform/runner.py"],
+                repo_root=fake_repo,
+                pr_author="evil_user",
+                event_name="pull_request",
+            )
+            self.assertTrue(any("受保护平台文件" in e for e in tamper_errs))
+            (fake_repo / ".github" / "CODEOWNERS").write_text("* @panxg33-eng\n", encoding="utf-8")
+
             upper_errs, _ = pol.check_pr_changed_paths(["cores/EvilCore/core.yaml"], repo_root=fake_repo)
             self.assertTrue(any("非法的处理器核目录名" in e for e in upper_errs))
 
