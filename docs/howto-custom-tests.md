@@ -12,7 +12,7 @@ simple_system_common.c┘                                   │
 test.yaml ──validate_schema.py / runner.py──► Schema 校验 + 正则解析日志 + 主机计时交叉核验 ──► 6 态分类
 ```
 
-- **统一裸机底座**：所有接入核遵循相同的 SRAM/MMIO 契约（RAM `0x0010_0000` 1 MB、入口 `0x0010_0080`、串口 `0x0002_0000`、停机 `0x0002_0008`、计时器 `0x0003_0000`），详见 [`docs/core-onboarding.md`](core-onboarding.md)。
+- **统一裸机底座**：所有接入核遵循相同的 SRAM/MMIO 契约（RAM `0x0010_0000` 1 MB、入口 `0x0010_0080`、高位非缓存串口 `0xF002_0000`、停机 `0xF002_0008`、计时器 `0xF003_0000`），详见 [`docs/core-onboarding.md`](core-onboarding.md)。
 - **源码隔离原则**：仓库不直接拷贝第三方处理器 RTL，统一通过环境变量（如 `PICORV32_DIR`）引用主仓同级目录。
 
 ## 2. 为什么边界测试必须用 `asm volatile`

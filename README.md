@@ -10,12 +10,11 @@
 > **1. 提交流程（严禁直接推送 `main`）**
 > - Fork 本仓库并基于最新 `main` 创建特性分支（命名如 `feat/cores-<核名>`）→ 按规范添加参评核适配文件 → 发起 **Pull Request (PR)**；
 > - 提交 PR 后，GitHub Actions 自动执行 **敏感文件与 PR 路径边界校验、硬件 ISA 真伪探针、公开 28 项 L1 功能合规门禁、随机总线反压准入测试、40 位上游 Commit 溯源快照验真**，并在受控隔离环境中完成私有隐藏性能集打榜，自动向 PR 输出双维成绩单与离线可视化报告；
-> - **三类 ISA 标准分榜**：根据硬件实测支持的指令集自动归入 **`RV32I` 榜（18 项 L1 功能）** / **`RV32IM` 榜（27 项 L1 功能）** / **`RV32IMC` 榜（28 项 L1 功能，含 `rv32uc_rvc` 压缩指令专项）**，标准榜统一采用 **`-O2` 编译**与**统一外置 MMIO 计时（`0x0003_0000`，主机 C++ 底座交叉防篡改校验）**；**性能极限榜**独立支持多编译优化探索。
+> - **三类 ISA 标准分榜**：根据硬件实测支持的指令集自动归入 **`RV32I` 榜（18 项 L1 功能）** / **`RV32IM` 榜（27 项 L1 功能）** / **`RV32IMC` 榜（28 项 L1 功能，含 `rv32uc_rvc` 压缩指令专项）**，标准榜统一采用 **`-O2` 编译**与**统一外置高位非缓存 MMIO 计时（`0xF003_0000`，主机 C++ 底座交叉防篡改校验）**；**性能极限榜**独立支持多编译优化探索。
 >
 > **2. 接入新处理器核提交清单**（统一通过平台受控的 **AXI4 零脚本声明式入口** [`cores/common/build_axi4_sim.sh`](cores/common/build_axi4_sim.sh) + [`flow/run_axi4_core.sh`](flow/run_axi4_core.sh) + [`cores/common/axi4_template/`](cores/common/axi4_template/README.md) 接入；内置基线范例 [`cores/picorv32/`](cores/picorv32/)）
-> - `cores/<核名>/core.yaml`：声明上游公开仓库 HTTPS 地址（`source.upstream`）、40 位完整 Commit SHA（`source.commit`）、总线协议（`axi4` / `axi4_lite`）、`sim.run_script: flow/run_axi4_core.sh`、真实支持的 ISA 扩展与特权模式及片上缓存结构；
-> - `cores/<核名>/adapter/`：仅提交对齐单口 `m_axi_*` 或哈佛双口 `i_axi_* + d_axi_*` 的纯 RTL 顶层包装（`<核名>_soc.sv`）与声明式文件清单 `rtl_files.f`（禁止提交自定义 `.sh`/`.cpp` 宿主机可执行代码）；
-> - `cores/<核名>/sw/`：遵循平台统一内存映射与 MMIO 计时契约的裸机启动与运行时文件（严禁篡改计时读取）。
+> - `cores/<核名>/core.yaml`：声明上游公开仓库 HTTPS 地址（`source.upstream`）、40 位完整 Commit SHA（`source.commit`）、总线协议（`axi4` / `axi4_lite`）、`sim.run_script: flow/run_axi4_core.sh`、真实支持的 RV32 ISA 扩展与特权模式及片上缓存结构；
+> - `cores/<核名>/adapter/`：仅提交对齐单口 `m_axi_*` 或哈佛双口 `i_axi_* + d_axi_*` 的纯 RTL 顶层包装（`<核名>_soc.sv`）与声明式文件清单 `rtl_files.f`（禁止提交自定义 `sw/` 或 `.sh`/`.cpp` 宿主机可执行代码，裸机运行时由平台 [`cores/common/sw/`](cores/common/sw/) 统一锁定提供）。
 >
 > **3. 三条安全与公平红线（触发即被 CI 自动拦截）**
 > - ❌ **禁止**将第三方或自研核整份 RTL 源码直接拷入本仓库（统一通过 `core.yaml` 锁定外部仓库 40 位 Commit 按需拉取）；
@@ -42,7 +41,7 @@ platform/ (硬件 ISA 探针 · 6 态并行调度 · 主机计时防篡改核验
 ```
 
 - **公开功能集（28 项）+ 私有隐藏性能集严格盲测物理分离**：公开主仓 `bench/` 提供 **28 项纯用户态 L1 功能合规测试**（11 `rv32ui` + 8 `rv32um` + 1 `rv32uc_rvc` + 8 `custom`，零 `Zicsr` 依赖）；性能评测基准集置于独立私有隐藏仓库（全量 `visibility: hidden`），评测时通过 `--extra-bench-dir` 动态隔离挂载并在运行后即刻销毁临时产物，对外公开产物（`results.json` / `compare_*.json` / `report.html` / PR 成绩单 / 历史账本 / 动态画像）统一隐藏真实题名（匿名化为 `hidden_perf_XX` / `hidden_func_XX` 或赛道聚合）并脱敏失败细节，彻底防止针对测试集过拟合刷分。
-- **全平台统一 MMIO 计时与主机侧防篡改核验**：周期计数 `CYCLES` 统一采集自平台 C++ 底座外置 64 位硬件计时器 `TIMER_MTIME`（`0x0003_0000`），底座同步记录真实仿真总拍数与每次 MMIO 计时器采样时间戳，由调度器自动交叉核验串口上报周期，精准拦截软件或顶层胶水伪造低周期行为。
+- **全平台统一 MMIO 计时与主机侧防篡改核验**：周期计数 `CYCLES` 统一采集自平台 C++ 底座外置 64 位硬件计时器 `TIMER_MTIME`（`0xF003_0000`），底座同步记录真实仿真总拍数与每次 MMIO 计时器采样时间戳，由调度器自动交叉核验串口上报周期，精准拦截软件或顶层胶水伪造低周期行为。
 - **统一 Full AXI4 仿真底座与免写 C++ 模板**：内置 [`cores/common/axi4_soc_base.hpp`](cores/common/axi4_soc_base.hpp)（支持 `FIXED`/`INCR`/`WRAP` 突发、AW/W 通道解耦、协议自检、固定访存等待与确定性随机反压，向下兼容 AXI4-Lite）及单/双口模板 [`cores/common/axi4_template/`](cores/common/axi4_template/README.md)。
 - **硬件 ISA 真伪探针**：[`platform/isa_probe.py`](platform/isa_probe.py) 支持 `TRAP_SAFE` / `ISOLATED` 双模式硬件实测，核验 `I/M/C/Zicsr/Zifencei/Zicntr/A/B/F` 与 `M/S/U` 特权模式，拦截 `core.yaml` 虚报。
 - **Docker 断网只读沙箱与资源配额**：[`docker/Dockerfile.eval`](docker/Dockerfile.eval) 与 [`platform/sandbox.py`](platform/sandbox.py) 提供 `--network=none`、`--read-only`、`--cap-drop=ALL`、CPU/内存/进程数/单文件体积硬限制，并配合 [`platform/queue_worker.py`](platform/queue_worker.py) 支持本地持久化多槽位并发调度。
